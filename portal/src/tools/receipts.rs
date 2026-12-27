@@ -30,14 +30,7 @@ impl Receipts {
         verify_source: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Value> {
         let id = args["request_id"].as_str().context("Missing request_id")?;
-        ensure!(
-            !id.is_empty()
-                && id.len() <= 80
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "Invalid request_id"
-        );
+        ensure!(super::valid_request_id(id), "Invalid request_id");
         let key: [u8; 32] =
             Sha256::digest(serde_json::to_vec(&(caller.scene, caller.task, id))?).into();
         let fingerprint = Sha256::digest(serde_json::to_vec(&(name, args))?).into();

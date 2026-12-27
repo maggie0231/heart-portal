@@ -491,6 +491,7 @@ mod task_reads {
                 -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
                 Box::pin(async move {
                     assert_eq!(verb, "security-approve");
+                    if self.0.access_mode().full { return Ok("allow-once".into()); }
                     self.1.fetch_add(1, Ordering::Relaxed);
                     Ok(if self.2 { "allow-task" } else { "deny" }.into())
                 })
@@ -513,6 +514,10 @@ mod task_reads {
             store.change_device(0, site(origin))?;
             let first = json!("https://docs.example/a");
             let next = json!({"urls":["https://docs.example/b"]});
+            store.change_access_mode(0, true).await?;
+            host.review_public_read(&first, Some("scene")).await?;
+            assert!(host.chat.as_ref().unwrap().access.sites.lock().await.is_empty());
+            store.change_access_mode(1, false).await?;
             assert_eq!(host.review_public_read(&first, Some("scene")).await.is_ok(), allowed);
             store.change_device(1, DeviceChange::Switch { capability: Capability::Camera, enabled: true })?;
             store.change_device(2, site("https://other.example"))?;
@@ -522,6 +527,10 @@ mod task_reads {
             store.change_device(4, site(origin))?;
             assert_eq!(host.review_public_read(&next, Some("scene")).await.is_ok(), allowed);
             assert_eq!(reviewer.1.load(Ordering::Relaxed), 2);
+            // Even a pending source check must preserve a refusal for this task.
+            store.change_access_mode(2, true).await?;
+            host.chat = Some(store.chats.bind(Some("scene"), &serde_json::Value::Null, 2)?);
+            assert_eq!(host.review_public_read(&next, Some("scene")).await.is_ok(), allowed);
         }
         Ok(())
     }

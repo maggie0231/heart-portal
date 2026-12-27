@@ -38,11 +38,21 @@ pub(crate) fn task_sandbox(store: &crate::permissions::Store, id: &str, boundary
     serde_json::json!({"subject":store.subject(), "id":id, "boundary":boundary})
 }
 
+type DirectoryDecisions = std::collections::HashMap<String, (String, Value)>;
+
+enum FileAccess {
+    Allowed,
+    Saved(String),
+    Review,
+}
+
 // Owned by one live execution, shared by all its concurrent Pi calls. Neither
 // the decision nor a newly selected directory survives a retry or restart.
 #[derive(Debug, Default)]
 pub(crate) struct TaskAccess {
-    decisions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (String, Value)>>>,
+    decisions: Arc<tokio::sync::Mutex<DirectoryDecisions>>,
+    // A confirmed Desktop grant stays revocable and belongs to this message only.
+    chat_grants: std::sync::Mutex<DirectoryDecisions>,
     pub operations: crate::permissions::operations::TaskDecisions,
     // Only the current delegation tree shares website decisions. Never store page URLs.
     pub sites: Arc<tokio::sync::Mutex<std::collections::HashMap<String, (i64, bool)>>>,
@@ -165,7 +175,7 @@ impl TaskAccess {
     // Carry resource permissions together with their resolution context.
     // The next submission still has its own source approval and step receipts.
     fn with_directory(&self, directory: ProjectDirectory) -> Arc<Self> {
-        Arc::new(Self { decisions: self.decisions.clone(), operations: self.operations.clone(), sites: self.sites.clone(), files: self.files.clone(), directory, device_stopped: Default::default() })
+        Arc::new(Self { decisions: self.decisions.clone(), operations: self.operations.clone(), sites: self.sites.clone(), files: self.files.clone(), directory, ..Default::default() })
     }
 
     pub fn delegated(&self) -> Arc<Self> {
@@ -182,24 +192,75 @@ impl TaskAccess {
 
     pub async fn covers_file(&self, store: &crate::permissions::Store, scene: &str,
         path: &std::path::Path, impact: crate::permissions::Impact) -> Result<bool> {
+        // Callers without a Desktop revocation watch cannot borrow a saved grant.
+        Ok(matches!(self.file_access(store, scene, path, impact, false).await?, FileAccess::Allowed))
+    }
+
+    async fn active_grant(&self, handler: &dyn super::client::ClientHandler, id: &str,
+        scene: Option<&str>) -> Result<bool> {
+        match handler.handle_client_command("sandbox-active", id, scene).await?.as_str() {
+            "active" => Ok(true),
+            "expired" => {
+                // A revoked child must not hide a still-valid parent. Discard
+                // only references to that grant, never an explicit task denial.
+                self.chat_grants.lock().unwrap().retain(|_, (saved, _)| saved != id);
+                Ok(false)
+            }
+            _ => anyhow::bail!("Invalid Desktop grant status"),
+        }
+    }
+
+    pub(super) async fn copy_access(&self, store: &crate::permissions::Store,
+        handler: &dyn super::client::ClientHandler, scene: &str, source: &std::path::Path,
+        target: &std::path::Path) -> Result<Option<Vec<tokio::sync::watch::Receiver<()>>>> {
+        use crate::permissions::Impact;
+        let mut watches = std::collections::BTreeMap::new();
+        for (path, impact) in [(source, Impact::Read), (target, Impact::Create)] {
+            loop {
+                match self.file_access(store, scene, path, impact, true).await? {
+                    FileAccess::Allowed => break,
+                    FileAccess::Review => return Ok(None),
+                    FileAccess::Saved(id) => {
+                        if watches.contains_key(&id) { break; }
+                        let watch = store.watch_sandbox(&id);
+                        if self.active_grant(handler, &id, Some(scene)).await? {
+                            watches.insert(id, watch);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(watches.into_values().collect()))
+    }
+
+    async fn file_access(&self, store: &crate::permissions::Store, scene: &str,
+        path: &std::path::Path, impact: crate::permissions::Impact, include_saved: bool) -> Result<FileAccess> {
         use crate::permissions::Decision;
         store.check_path(path)?;
         match store.evaluate(path, impact)? {
-            Some(Decision::Deny) => return Ok(false),
-            Some(Decision::Allow) => return Ok(true),
+            Some(Decision::Deny) => return Ok(FileAccess::Review),
+            Some(Decision::Allow) => return Ok(FileAccess::Allowed),
             _ => {}
         }
         let decisions = self.decisions.lock().await;
+        let saved = include_saved.then(|| self.chat_grants.lock().unwrap());
         let revision = store.current_revision()?;
-        for (key, (answer, boundary)) in decisions.iter() {
-            if answer == "deny" { continue; }
+        let mut nearest = None;
+        for (key, (answer, boundary)) in decisions.iter().chain(saved.iter().flat_map(|map| map.iter())) {
             let root = std::path::Path::new(boundary["root"].as_str().context("Missing root")?);
             let dir = std::path::Path::new(boundary["directory"].as_str().context("Missing directory")?);
             if !path.starts_with(dir) || !store.directory_review(root, path)? { continue; }
             let current = task_sandbox(store, "", &sandbox_boundary(root, dir)?);
-            if &Self::key(&current, Some(scene), revision)? == key { return Ok(true); }
+            if &Self::key(&current, Some(scene), revision)? != key { continue; }
+            let depth = dir.components().count();
+            if nearest.as_ref().is_some_and(|(previous, _)| *previous >= depth) { continue; }
+            let access = if answer == "deny" { FileAccess::Review }
+                else if decisions.contains_key(key) { FileAccess::Allowed }
+                else { FileAccess::Saved(answer.clone()) };
+            nearest = Some((depth, access));
         }
-        Ok(false)
+        Ok(nearest.map_or(FileAccess::Review, |(_, access)| access))
     }
 
     fn key(task: &Value, scene: Option<&str>, revision: i64) -> serde_json::Result<String> {
@@ -208,18 +269,25 @@ impl TaskAccess {
             &boundary["directory"], &boundary["directoryObject"], scene, revision))
     }
 
-    fn decision(decisions: &std::collections::HashMap<String, (String, Value)>, task: &Value,
+    fn decision(decisions: &DirectoryDecisions, task: &Value,
         scene: Option<&str>, revision: i64) -> Result<Option<String>> {
         let key = |scope: &Value| Self::key(scope, scene, revision);
         if let Some((id, _)) = decisions.get(&key(task)?) { return Ok(Some(id.clone())); }
         let boundary = &task["boundary"];
-        if boundary["directory"] == boundary["root"] { return Ok(None); }
-        // sandbox_boundary has already checked canonical containment. Only
-        // inherit down from an approved root, never up from a child.
+        if decisions.is_empty() { return Ok(None); }
+        let root = std::path::Path::new(boundary["root"].as_str().context("Missing root")?);
+        let directory = std::path::Path::new(boundary["directory"].as_str().context("Missing directory")?);
+        // A task can start below the workspace root. Check the nearest reviewed
+        // ancestor first, using its current identity in case it was replaced.
         let mut parent = task.clone();
-        parent["boundary"]["directory"] = boundary["root"].clone();
-        parent["boundary"]["directoryObject"] = boundary["rootObject"].clone();
-        Ok(decisions.get(&key(&parent)?).map(|(id, _)| id.clone()))
+        for dir in directory.ancestors().skip(1).take_while(|dir| dir.starts_with(root)) {
+            let candidate = serde_json::to_value(dir)?;
+            if !decisions.values().any(|(_, scope)| scope["directory"] == candidate) { continue; }
+            parent["boundary"]["directory"] = candidate;
+            parent["boundary"]["directoryObject"] = crate::permissions::identity(dir)?.into();
+            if let Some((id, _)) = decisions.get(&key(&parent)?) { return Ok(Some(id.clone())); }
+        }
+        Ok(None)
     }
 
     pub async fn review(&self, handler: &dyn super::client::ClientHandler,
@@ -230,6 +298,14 @@ impl TaskAccess {
         let response = |id: String| if chat && id != "deny" { "allow-once".to_owned() } else { id };
         if let Some(answer) = Self::decision(&decisions, task, scene, revision)? {
             return Ok(response(answer));
+        }
+        if chat {
+            loop {
+                let grant = Self::decision(&self.chat_grants.lock().unwrap(), task, scene, revision)?;
+                let Some(id) = grant else { break };
+                // Return the original ID so execution still watches and rechecks revocation.
+                if self.active_grant(handler, &id, scene).await? { return Ok(id); }
+            }
         }
         let key = Self::key(task, scene, revision)?;
         let verb = if chat { "sandbox-review" } else { "security-approve" };
@@ -242,6 +318,9 @@ impl TaskAccess {
             let id = if reply == "deny" { reply } else { uuid::Uuid::new_v4().to_string() };
             decisions.insert(key, (id.clone(), task["boundary"].clone()));
             return Ok(response(id));
+        }
+        if chat && uuid::Uuid::parse_str(&reply).is_ok() {
+            self.chat_grants.lock().unwrap().insert(key, (reply.clone(), task["boundary"].clone()));
         }
         Ok(reply)
     }
@@ -610,7 +689,7 @@ mod tests {
         let chats = crate::permissions::chat::Chats::default();
         let submit = |scene: &str, plan: Option<&str>, confirmed: Option<&str>| -> Result<_> {
             let id = chats.begin_submission(scene.into(), "request".into(),
-                plan.map(str::to_owned), confirmed.map(str::to_owned))?;
+                plan.map(str::to_owned), confirmed.map(str::to_owned), None)?;
             let (access, _) = chats.task_access(&id, scene).unwrap();
             chats.end(&id);
             Ok(access)
@@ -640,6 +719,34 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn work_artifact_uses_only_task_decisions_even_with_a_cached_child_grant() -> Result<()> {
+        use crate::permissions::{Impact, Store};
+        let fixture = crate::kits::tests::TestKits::new();
+        let profile = fixture.0.join("profile");
+        std::fs::create_dir(&profile)?;
+        let store = Store::open(&profile.join("registration"), "a".repeat(64))?;
+        let root = fixture.0.canonicalize()?.join("project");
+        let child = root.join("output");
+        std::fs::create_dir_all(&child)?;
+        let file = child.join("result.txt");
+        std::fs::write(&file, "result")?;
+        let access = TaskAccess::default().continuation();
+        let entry = |dir: &std::path::Path, answer: &str| -> Result<_> {
+            let boundary = sandbox_boundary(&root, dir)?;
+            let key = TaskAccess::key(&task_sandbox(&store, "", &boundary), Some("scene"), store.current_revision()?)?;
+            Ok((key, (answer.to_owned(), boundary)))
+        };
+        let covered = || access.covers_file(&store, "scene", &file, Impact::Read);
+        access.chat_grants.lock().unwrap().extend([entry(&child, "saved")?]);
+        assert!(!covered().await?);
+        access.decisions.lock().await.extend([entry(&root, "task")?]);
+        assert!(covered().await?);
+        access.decisions.lock().await.extend([entry(&child, "deny")?]);
+        assert!(!covered().await?);
+        Ok(())
+    }
+
     #[test]
     fn scope_follows_the_actual_sandbox_directories_not_shell_text() -> Result<()> {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -655,7 +762,19 @@ mod tests {
         let key = |b: &Value| TaskAccess::key(&make(b), Some("scene"), 2).unwrap();
         let mut decisions = std::collections::HashMap::from([(key(&initial), ("child".to_owned(), initial.clone()))]);
         assert!(TaskAccess::decision(&decisions, &make(&root_scope), Some("scene"), 2)?.is_none());
+        let deep = root.join("nested").join("src").join("docs");
+        std::fs::create_dir_all(&deep)?;
+        let descendant = || scope(serde_json::json!({"workdir":deep})).map(|b| make(&b));
+        let sibling = root.join("nested-other");
+        std::fs::create_dir(&sibling)?;
+        let other = make(&scope(serde_json::json!({"workdir":sibling}))?);
+        assert!(TaskAccess::decision(&decisions, &other, Some("scene"), 2)?.is_none());
+        assert_eq!(TaskAccess::decision(&decisions, &descendant()?, Some("scene"), 2)?.as_deref(), Some("child"));
+        assert!(TaskAccess::decision(&decisions, &descendant()?, Some("scene"), 3)?.is_none());
         decisions.insert(key(&root_scope), ("root".to_owned(), root_scope.clone()));
+        decisions.insert(key(&initial), ("deny".to_owned(), initial.clone()));
+        assert_eq!(TaskAccess::decision(&decisions, &descendant()?, Some("scene"), 2)?.as_deref(), Some("deny"));
+        decisions.insert(key(&initial), ("child".to_owned(), initial.clone()));
         assert_eq!(TaskAccess::decision(&decisions, &make(&initial), Some("scene"), 2)?.as_deref(), Some("child"));
         decisions.remove(&key(&initial));
         let child = make(&initial);
@@ -668,8 +787,11 @@ mod tests {
         delegated["subject"] = Value::from("different");
         assert!(TaskAccess::decision(&decisions, &delegated, Some("scene"), 2)?.is_none());
         assert!(scope(serde_json::json!({"workdir":".."})).is_err());
+        decisions.remove(&key(&root_scope));
+        decisions.insert(key(&initial), ("child".to_owned(), initial.clone()));
         std::fs::rename(root.join("nested"), root.join("old"))?;
-        std::fs::create_dir(root.join("nested"))?;
+        std::fs::create_dir_all(&deep)?;
+        assert!(TaskAccess::decision(&decisions, &descendant()?, Some("scene"), 2)?.is_none());
         assert_ne!(initial, scope(serde_json::json!({"workdir":"nested"}))?);
         std::fs::remove_dir_all(root)?;
         Ok(())

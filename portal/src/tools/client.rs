@@ -342,7 +342,16 @@ impl super::ToolHost {
             }
         }
         if !discovery {
-            self.confirm_request(tool_name, arguments, scene_id).await?;
+            // Use the same launch key for source checks, refusals and execution.
+            let source_args = if tool_name == "portal_work" {
+                if let Some(start) = self.chat.as_ref().and_then(|chat| chat.work_start.as_ref()) {
+                    start.bind_request(&mut call, scene_id);
+                }
+                &call
+            } else {
+                arguments
+            };
+            self.confirm_request(tool_name, source_args, scene_id).await?;
         }
         call["allowExec"] = (*self.commands.borrow()).into();
         call["supervised"] = (mode == PermissionMode::Supervised).into();

@@ -53,9 +53,9 @@ impl super::ToolHost {
                 _ => anyhow::bail!("Website permissions changed"),
             }
             if let Some(&(version, allowed)) = choices.get(origin) {
-                if version == policy.site_version(origin) && source.is_none() {
+                if version == policy.site_version(origin) {
                     ensure!(allowed, "Website access declined for this task");
-                    continue;
+                    if source.is_none() { continue; }
                 }
             }
             let request = serde_json::json!({
@@ -69,8 +69,12 @@ impl super::ToolHost {
             ).await?;
             current()?;
             policy = store.check_web(targets, Some(policy.revision))?;
-            let allowed = matches!(answer.as_str(), "allow-task" | "allow-always");
+            // Full access acknowledges only this request. Do not pass that
+            // decision to a later mode, plan continuation or delegated task.
+            let once = answer == "allow-once" && mode.full && self.chat.is_some();
+            let allowed = once || matches!(answer.as_str(), "allow-task" | "allow-always");
             if let Some(pending) = source.take() { pending.resolve(mode.revision, allowed)?; }
+            if once { continue; }
             if answer == "allow-always" {
                 policy = store.change_device(policy.revision, DeviceChange::Site {
                     original: Some(origin.clone()), origin: origin.clone(), rule: SiteRule::Allow,

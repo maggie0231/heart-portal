@@ -545,7 +545,11 @@ async fn publish_question_answer(State(state): State<WorkState>, headers: Header
 #[derive(serde::Deserialize)]
 #[serde(tag="action", rename_all="camelCase", deny_unknown_fields)]
 enum PermissionCommand {
-    BeginChat { scene:String, summary:String, plan:Option<String>, confirmed:Option<String> },
+    BeginChat {
+        scene:String, summary:String, plan:Option<String>, confirmed:Option<String>,
+        #[serde(rename = "workStart")]
+        work_start: Option<crate::permissions::chat::WorkStart>,
+    },
     TaskFile { id:String, scene:String, path:PathBuf, registration:bool },
     EndChat { id:String },
     Settings,
@@ -582,9 +586,9 @@ async fn permissions(State(state):State<WorkState>, headers:HeaderMap, Json(comm
         return Err(failure("Portal account changed"));
     }
     let value=match command {
-        PermissionCommand::BeginChat{scene,summary,plan,confirmed}=>{
+        PermissionCommand::BeginChat{scene,summary,plan,confirmed,work_start}=>{
             let disabled = crate::tools::disabled_devices_for(&summary, store);
-            let id = store.chats.begin_submission(scene,summary,plan,confirmed).map_err(failure)?;
+            let id = store.chats.begin_submission(scene,summary,plan,confirmed,work_start).map_err(failure)?;
             json!({"id":id, "disabledDevices":disabled})
         },
         PermissionCommand::TaskFile{id,scene,path,registration}=>{
@@ -713,7 +717,7 @@ pub async fn start(host: ToolHost) -> Result<Option<tokio::task::JoinHandle<()>>
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "executorPermissions":true, "workflowCallbacks":true, "questionCallbacks":true}))?.as_bytes())?;
+    options.open(&file)?.write_all(serde_json::to_string(&json!({"pid":std::process::id(), "nonce":nonce, "port":port, "token":token, "launchAdmission":admission, "images":true, "files":true, "steerAttachments":builtin, "modelSelection":builtin, "executorPermissions":true, "workflowCallbacks":true, "questionCallbacks":true, "workStart":true}))?.as_bytes())?;
     Ok(Some(tokio::spawn(async move { let _ = axum::serve(listener, router).await; })))
 }
 

@@ -656,7 +656,7 @@ impl Delivery {
         req.verify()?;
         let args = req.arguments.clone();
         let commit = file::Commit {
-            shared: req.sandbox_grant.get().map(|(_, id)| store.watch_sandbox(id)),
+            shared: req.sandbox_grant.get().into_iter().map(|(_, id)| store.watch_sandbox(id)).collect(),
             delivery: Some(self),
             scope: Some((store, req.revision)),
             mode_revision: req.mode_revision.or(Some(mode.revision)),

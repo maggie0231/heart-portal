@@ -16,7 +16,62 @@ pub(crate) struct Chats(
     Mutex<HashMap<String, (String, Arc<crate::tools::exec::TaskAccess>)>>,
 );
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkStart {
+    item_id: String,
+    request_id: String,
+}
+
+impl WorkStart {
+    // The click owns the launch key. A model can supply a fresh key on each
+    // attempt, but must never select a different launch or bypass its receipt.
+    pub fn bind_request(&self, call: &mut Value, scene: Option<&str>) {
+        if !matches!(call["operation"].as_str(), Some("run.start" | "run.status")) {
+            return;
+        }
+        let input = &call["input"];
+        if call["id"].as_str().or_else(|| input["item_id"].as_str()) != Some(self.item_id.as_str())
+            || input.get("dispatch_id").is_some()
+            || input.get("scene_id").is_some_and(|id| id.as_str() != scene)
+            || input.get("request_id").is_some_and(|id| !id.as_str().is_some_and(crate::tools::valid_request_id))
+        {
+            return;
+        }
+        if call["id"].is_string() {
+            call["id"] = Value::Null;
+            call["input"] = serde_json::json!({"item_id": self.item_id});
+        }
+        call["input"]["request_id"] = Value::String(self.request_id.clone());
+    }
+
+    // The dedicated Work parser already normalized id vs. input and decoded
+    // stringified input. Desktop still checks the command schema and effects.
+    pub fn matches(&self, call: &Value, scene: Option<&str>) -> bool {
+        let input = &call["input"];
+        let item = call["id"].as_str().or_else(|| input["item_id"].as_str());
+        let request = input.get("request_id");
+        match call["operation"].as_str() {
+            Some("run.executors") => item.is_none()
+                && (input.is_null() || input.as_object().is_some_and(|o| o.is_empty())),
+            // Executor discovery includes its model catalog. Desktop validates
+            // the executor and reviews access to external providers separately.
+            Some("run.models") => call["id"].is_null()
+                && input.as_object().is_some_and(|o| o.len() == 1)
+                && input["executor"].as_str().is_some_and(|id| !id.trim().is_empty()),
+            Some("task.get" | "run.status") => item == Some(self.item_id.as_str())
+                && request.is_none_or(|id| id == &self.request_id),
+            Some("run.start") => item == Some(self.item_id.as_str())
+                && request.is_some_and(|id| id == &self.request_id)
+                && input.get("dispatch_id").is_none()
+                && input.get("scene_id").is_none_or(|id| id.as_str() == scene),
+            _ => false,
+        }
+    }
+}
+
 struct SendRecord {
+    work_start: Option<WorkStart>,
     callback_until: Option<std::time::Instant>,
     completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
@@ -29,6 +84,7 @@ struct SendRecord {
 
 #[derive(Clone)]
 pub(crate) struct Binding {
+    pub work_start: Option<WorkStart>,
     pub callback: bool,
     pub completion: Option<String>,
     source_review: Arc<tokio::sync::Mutex<Option<(i64, bool)>>>,
@@ -77,10 +133,10 @@ impl PendingSource<'_> {
 impl Chats {
     #[cfg(test)]
     pub fn begin(&self, scene: String, summary: String) -> Result<String> {
-        self.begin_submission(scene, summary, None, None)
+        self.begin_submission(scene, summary, None, None, None)
     }
 
-    pub fn begin_submission(&self, scene: String, summary: String, plan: Option<String>, confirmed: Option<String>) -> Result<String> {
+    pub fn begin_submission(&self, scene: String, summary: String, plan: Option<String>, confirmed: Option<String>, work_start: Option<WorkStart>) -> Result<String> {
         ensure!(
             !scene.is_empty()
                 && scene.len() <= 256
@@ -100,6 +156,7 @@ impl Chats {
         self.0.lock().unwrap().insert(
             id.clone(),
             SendRecord {
+                work_start,
                 callback_until: None,
                 completion: None,
                 source_review: Default::default(),
@@ -121,6 +178,7 @@ impl Chats {
         sends.retain(|_, row| row.callback_until.is_none_or(|end| now < end));
         ensure!(!sends.contains_key(id), "Duplicate Work association");
         sends.insert(id.to_owned(), SendRecord {
+            work_start: None,
             completion: completion.map(str::to_owned),
             callback_until: Some(now + std::time::Duration::from_secs(15 * 60)),
             scene: scene.to_owned(), summary: "Work".into(), access: Default::default(),
@@ -148,7 +206,7 @@ impl Chats {
     }
     // A single pending decision spans planning and the visible approval.
     // Dropping it on cancellation records nothing. Only the live submission
-    // shares the answer, and only for the mode in which it was confirmed.
+    // shares the answer. A mode change expires approval but never a refusal.
     pub async fn pending_source<'a>(
         &'a self, binding: &'a Binding, revision: i64,
     ) -> Result<Option<PendingSource<'a>>> {
@@ -156,10 +214,8 @@ impl Chats {
         let decision = binding.source_review.lock().await;
         ensure!(self.current(binding), "Chat request changed");
         match *decision {
-            Some((version, allowed)) if version == revision => {
-                ensure!(allowed, "Chat source not confirmed. No action was taken.");
-                Ok(None)
-            }
+            Some((_, false)) => anyhow::bail!("Chat source not confirmed. No action was taken."),
+            Some((version, true)) if version == revision => Ok(None),
             _ => Ok(Some(PendingSource { chats: self, binding, decision })),
         }
     }
@@ -237,6 +293,7 @@ impl Chats {
             .context("Submission no longer active")?;
         ensure!(send.steps.insert((step, rpc)), "Duplicate chat tool call");
         Ok(Binding {
+            work_start: send.work_start.clone(),
             callback: send.callback_until.is_some(),
             completion: send.completion.clone(),
             source_review: send.source_review.clone(),
@@ -252,6 +309,66 @@ impl Chats {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn start_only_identifies_the_selected_work_steps() -> Result<()> {
+        let chats = Chats::default();
+        let start = WorkStart { item_id: "selected".into(), request_id: "retry".into() };
+        let id = chats.begin_submission("one".into(), "start".into(), None, None, Some(start))?;
+        let binding = chats.bind(Some("one"), &Value::Null, 1)?;
+        let scope = binding.work_start.as_ref().unwrap();
+        let matches = |call| scope.matches(&call, Some("one"));
+        assert!(matches(json!({"operation":"task.get","id":"selected"})));
+        assert!(matches(json!({"operation":"run.executors","input":{}})));
+        assert!(matches(json!({"operation":"run.models","input":{"executor":"internal"}})));
+        assert!(!matches(json!({"operation":"run.models","input":{"executor":"internal","item_id":"other"}})));
+        assert!(matches(json!({"operation":"run.status","input":{"item_id":"selected","request_id":"retry"}})));
+        for op in ["run.start", "run.status"] {
+            let mut short = json!({"operation":op,"id":"selected","input":null});
+            scope.bind_request(&mut short, Some("one"));
+            assert!(short["id"].is_null());
+            assert_eq!(short["input"], json!({"item_id":"selected","request_id":"retry"}));
+            for supplied in [None, Some("generated_key"), Some("retry")] {
+                let mut call = json!({"operation":op,"input":{"item_id":"selected"}});
+                if let Some(id) = supplied {
+                    call["input"]["request_id"] = json!(id);
+                }
+                scope.bind_request(&mut call, Some("one"));
+                assert_eq!(call["input"]["request_id"], "retry");
+                assert!(matches(call));
+            }
+        }
+        for invalid in [json!(false), json!("bad key"), json!(null)] {
+            let mut call = json!({"operation":"run.start","input":{"item_id":"selected","request_id":invalid}});
+            scope.bind_request(&mut call, Some("one"));
+            assert!(!matches(call));
+        }
+        let mut launch = json!({"operation":"run.start","input":{"item_id":"selected","request_id":"retry","scene_id":"one"}});
+        assert!(matches(launch.clone()));
+        for key in ["item_id", "scene_id", "dispatch_id"] {
+            let mut other = launch.clone();
+            other["input"]["request_id"] = json!("generated");
+            other["input"][key] = json!("different");
+            scope.bind_request(&mut other, Some("one"));
+            assert_eq!(other["input"]["request_id"], "generated");
+            assert!(!matches(other));
+        }
+        launch["input"].as_object_mut().unwrap().remove("request_id");
+        assert!(!matches(launch));
+        assert!(!matches(json!({"operation":"task.delete","input":{"item_id":"selected"}})));
+        assert!(!matches(json!({"operation":"task.get","id":"other"})));
+        assert!(!matches(json!({"operation":"run.executors","input":{"item_id":"other"}})));
+        assert!(chats.pending_source(&binding, 1).await?.is_some());
+        let other = chats.begin("one".into(), "other".into())?;
+        assert!(chats.pending_source(&binding, 1).await.is_err());
+        chats.end(&other);
+        chats.pending_source(&binding, 1).await?.unwrap().resolve(1, false)?;
+        assert!(chats.pending_source(&binding, 1).await.is_err());
+        chats.end(&id);
+        chats.begin("one".into(), "start".into())?;
+        assert!(chats.bind(Some("one"), &Value::Null, 2)?.work_start.is_none());
+        Ok(())
+    }
 
     #[test]
     fn callback_needs_explicit_metadata_and_never_delegates() -> Result<()> {
@@ -288,8 +405,13 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
         assert!(chats.verify_source(&first,3,async { Ok("deny".to_string()) }).await.is_err());
         assert!(chats.verify_source(&second,3,review()).await.is_err());
+        assert!(chats.verify_source(&second,4,review()).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
         chats.end(&id);
         assert!(chats.verify_source(&first,1,review()).await.is_err());
+        chats.begin("one".into(), "new message".into())?;
+        let next = chats.bind(Some("one"), &Value::Null, 3)?;
+        chats.verify_source(&next,4,review()).await?;
         Ok(())
     }
 

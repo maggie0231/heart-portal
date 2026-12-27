@@ -59,12 +59,12 @@ pub(crate) struct Commit<'a> {
     pub scope: Option<(&'a crate::permissions::Store, i64)>,
     pub mode_revision: Option<i64>,
     pub chat: Option<&'a crate::permissions::chat::Binding>,
-    pub shared: Option<tokio::sync::watch::Receiver<()>>,
+    pub shared: Vec<tokio::sync::watch::Receiver<()>>,
 }
 
 impl Commit<'_> {
     pub(super) fn check(&self) -> Result<()> {
-        anyhow::ensure!(self.shared.as_ref().is_none_or(|grant| grant.has_changed().is_ok()),
+        anyhow::ensure!(self.shared.iter().all(|grant| grant.has_changed().is_ok()),
             "Shared permission revoked before file submission");
         if let Some((store, revision)) = self.scope {
             anyhow::ensure!(store.current_revision()? == revision
@@ -90,7 +90,8 @@ impl Commit<'_> {
         let mode = store.access_mode();
         self.check()?;
         let read = store.guard_read(mode, revision, operation);
-        let value = if let Some(mut grant) = self.shared.clone() {
+        // Reads have one source. Copies can additionally depend on a destination grant.
+        let value = if let Some(mut grant) = self.shared.first().cloned() {
             tokio::select! {
                 biased;
                 _ = grant.changed() => anyhow::bail!("Shared permission revoked during read"),
@@ -691,6 +692,7 @@ pub(crate) async fn copy(config: &PortalConfig, arguments: Value, approved_targe
     let lock = mutation_lock(&target);
     let _guard = lock.lock().await;
     anyhow::ensure!(approved_target.is_none_or(|p| p == target), "Copy destination changed after approval");
+    commit.check()?;
     let bytes = bounded_bytes(config, &source, 128 * 1024 * 1024).await?;
     create_file(&target, &bytes, reviewed, commit).await?;
     Ok(write_result(&target, &bytes, "Input file staged in workspace".into()))
@@ -1286,7 +1288,9 @@ mod tests {
         let revision = store.current_revision().unwrap();
         for shared in [true, false] {
             let held = lock.lock().await;
-            let commit = Commit { scope: Some((&store, revision)), shared: shared.then(||store.watch_sandbox("grant")), ..Default::default() };
+            let commit = Commit { scope: Some((&store, revision)), shared: if shared {
+                vec![store.watch_sandbox("source"), store.watch_sandbox("grant")]
+            } else { vec![] }, ..Default::default() };
             let args = serde_json::json!({"path":"report.txt","content":"changed","append":true});
             let write = write_content(&config, args, &commit, None);
             tokio::pin!(write);

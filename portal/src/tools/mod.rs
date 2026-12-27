@@ -79,6 +79,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+pub(crate) fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 // Child processes, adapters and model tools can put arbitrary content in
 // errors. Emit only recognized categories, never the raw output or arguments.
 pub(crate) fn failure_kind(message: &str) -> &'static str {
@@ -921,6 +927,22 @@ impl ToolHost {
         };
         let mode = store.access_mode();
         let mut access = store.watch_access(mode)?;
+        // A Start click identifies a bounded Work request. A mismatched step
+        // cannot turn it into a prompt for authority over the entire chat.
+        if let Some(start) = binding.work_start.as_ref().filter(|_| name == "portal_work") {
+            let matches = start.matches(args, scene);
+            if matches || !mode.full {
+                let pending = tokio::select! {
+                    biased;
+                    _ = access.changed() => anyhow::bail!("Chat review expired"),
+                    pending = store.chats.pending_source(binding, mode.revision) => pending?,
+                };
+                store.watch_access(mode)?;
+                anyhow::ensure!(matches || pending.is_none(),
+                    "Outside the selected Work start. No action was taken. Use task.get, run.executors, run.models, run.start or run.status for the selected task only. Use the item_id from its link and omit scene_id, dispatch_id and request_id.");
+                return Ok(());
+            }
+        }
         let review = serde_json::json!({"verifySource":binding.id,
             "summary":binding.summary,"effect":effect,"full":mode.full}).to_string();
         tokio::select! {
@@ -1286,13 +1308,16 @@ impl ToolHost {
         }
         // Copying needs both the source read and the exclusive destination create.
         // A project grant alone never allows a write outside the project.
+        let mut shared = Vec::new();
         if let (Some(store), Some(scene), Some(source), Some(target)) = (store, scene_id, &plan.file, &destination) {
             if let Some(access) = self.chat.as_ref().map(|chat| &chat.access)
                 .or_else(|| self.delivery.as_ref().and_then(|delivery| delivery.access.as_ref())) {
-                if tool_name == "portal_file_copy" && plan.decision == security::Decision::Ask && !file::sensitive_read(&invocation_config, source)?
-                    && access.covers_file(store, scene, source, crate::permissions::Impact::Read).await?
-                    && access.covers_file(store, scene, target, crate::permissions::Impact::Create).await? {
-                    plan.decision = security::Decision::Allow;
+                if tool_name == "portal_file_copy" && host_mode.is_none()
+                    && plan.decision == security::Decision::Ask && !file::sensitive_read(&invocation_config, source)? {
+                    if let Some(watches) = access.copy_access(store, self.client_handler.as_ref(), scene, source, target).await? {
+                        shared = watches;
+                        plan.decision = security::Decision::Allow;
+                    }
                 }
             }
         }
@@ -1667,8 +1692,9 @@ impl ToolHost {
         let mut host_run = if let (Some(store), Some(revision), None) = (sandbox_store, mount_revision, host_mode) {
             Some(store.sandbox_run(&invocation_config.security.workspace_root, revision, sandbox_grant.clone())?)
         } else { None };
-        let shared = store.zip(sandbox_grant.as_deref()).filter(|_| tool_name != "portal_exec")
-            .map(|(store, id)| store.watch_sandbox(id));
+        if let Some((store, id)) = store.zip(sandbox_grant.as_deref()).filter(|_| tool_name != "portal_exec") {
+            shared.push(store.watch_sandbox(id));
+        }
         if let Some(mut scope) = sandbox {
             scope.as_object_mut().unwrap().remove("upgradeRead");
             if let Some(grant) = sandbox_grant.as_ref() {
