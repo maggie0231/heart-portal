@@ -635,6 +635,7 @@ async fn run() -> Result<()> {
             endpoint.set_fragment(None);
             tool_host = tool_host.with_client_handler(std::sync::Arc::new(
                 tools::client::DesktopClientHandler {
+                    access_subject: std::env::var("HEART_PORTAL_ACCESS_SUBJECT").ok().filter(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
                     permissions: if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
                         std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
                             .map(|subject| {

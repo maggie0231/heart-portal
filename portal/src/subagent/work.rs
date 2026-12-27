@@ -32,6 +32,7 @@ pub(super) struct Relocation {
 
 #[derive(Default)]
 pub(crate) struct WorkSubmission {
+    pub chat_spawn: bool,
     pub access: Option<std::sync::Arc<crate::tools::exec::TaskAccess>>,
     pub images: Vec<WorkImage>,
     pub defer_callback: bool,
@@ -422,7 +423,7 @@ async fn create(State(state): State<WorkState>, headers: HeaderMap, Json(body): 
                 state.host.subagent.handler().permissions()?.chats.delegated(id.to_str().ok()?, &body.scene_id)
             });
             let reply = state.host.call_with_submission("portal_subagent_spawn", json!({"brief":brief, "workdir":body.workdir, "scene_id":body.scene_id, "session":format!("work-{launch}")}), Some(&body.scene_id),
-                WorkSubmission { access, images, defer_callback: body.defer_callback, model: body.model, relocation: None }).await;
+                WorkSubmission { chat_spawn:false, access, images, defer_callback: body.defer_callback, model: body.model, relocation: None }).await;
             if reply.as_ref().is_ok_and(|result| result["isError"] != true) { staged.keep(); }
             reply
         }
@@ -936,6 +937,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let file = root.join("client");
         let handler = crate::tools::client::DesktopClientHandler {
+            access_subject: None,
             permissions: Some(crate::permissions::Store::open(&file, "c".repeat(64)).unwrap()),
             file,
             endpoint: format!("http://{address}"),

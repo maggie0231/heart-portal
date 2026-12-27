@@ -1180,7 +1180,7 @@ impl SubagentManager {
     // before lookup, including ancestry, deduplication and Work recovery.
     fn owned_tasks<'a>(&self, ledger: &'a Ledger) -> impl DoubleEndedIterator<Item = &'a TaskRecord> + 'a {
         let handler = self.handler();
-        ledger.tasks.iter().filter(move |row| row.belongs_to(handler.permissions().map(|store| store.subject())))
+        ledger.tasks.iter().filter(move |row| row.belongs_to(handler.task_owner()))
     }
 
     fn owned_task<'a>(&self, ledger: &'a Ledger, id: &str) -> Option<&'a TaskRecord> {
@@ -1276,7 +1276,7 @@ impl SubagentManager {
         if let Some(thinking) = req.thinking.as_mut() {
             *thinking = thinking.to_ascii_lowercase();
         }
-        let WorkSubmission { access, images, defer_callback, model, relocation } = submission;
+        let WorkSubmission { chat_spawn, access, images, defer_callback, model, relocation } = submission;
         let selection = model.resolve(continuation.and_then(|(parent, _)| parent.model_selection.as_ref()));
         let builtin = self.uses_task_bridge() && self.daemon().has_builtin_runner();
         anyhow::ensure!(selection.is_none() || builtin, "Model selection requires the built-in Desktop Pi runner");
@@ -1327,6 +1327,10 @@ impl SubagentManager {
         }
         let parent = continuation.map(|(row,_)|row);
         let handler = self.handler();
+        if chat_spawn && builtin && req.scene_id.is_some() {
+            let request = json!({"tool":"portal_subagent_spawn","taskId":task_id,"targets":[]});
+            handler.handle_client_command("resource-access", &request.to_string(), req.scene_id.as_deref()).await?;
+        }
         let permissions = handler.permissions();
         let moved_directory = relocation.as_ref().map(|choice|choice.object.clone())
             .or_else(||parent.and_then(|row|row.moved_directory.clone()));
@@ -1457,7 +1461,7 @@ impl SubagentManager {
             }
             let record = ledger.tasks.last_mut().expect("task was just inserted");
             record.native_session = task.builtin_session_file.is_some();
-            record.permission_subject = permissions.map(|store| store.subject().to_owned());
+            record.permission_subject = handler.task_owner().map(str::to_owned);
             if record.native_session {
                 record.moved_directory = moved_directory;
             }
@@ -2408,7 +2412,7 @@ impl SubagentManager {
             if suppress_callback {
                 ledger.set_callback_state(&task.task_id, LedgerCallbackState::Suppressed);
             }
-            ledger.prune(self.handler().permissions().map(|store| store.subject()));
+            ledger.prune(self.handler().task_owner());
             ledger.save_lossy();
         }
         drop(inner);
@@ -2959,7 +2963,7 @@ impl SubagentManager {
 
         let state = self.config.resolved_state_dir();
         let handler = self.handler();
-        let subject = handler.permissions().map(|store| store.subject());
+        let subject = handler.task_owner();
         self.restore_waiting().await;
         let (changed, pending) = {
             let mut ledger = self.ledger.lock().await;
@@ -3195,7 +3199,7 @@ impl SubagentManager {
         {
             let mut ledger = self.ledger.lock().await;
             // Open rows are genuinely interrupted; the next start reconciles them.
-            ledger.prune(self.handler().permissions().map(|store| store.subject()));
+            ledger.prune(self.handler().task_owner());
             ledger.save_lossy();
         }
 
@@ -3241,8 +3245,8 @@ impl SubagentManager {
     // transcript may contain turns from more than one earlier credential.
     fn session_storage_key(&self, key: &str) -> String {
         use sha2::{Digest, Sha256};
-        match self.handler().permissions() {
-            Some(store) => format!("managed/{:x}", Sha256::digest(json!([store.subject(), key]).to_string())),
+        match self.handler().task_owner() {
+            Some(subject) => format!("managed/{:x}", Sha256::digest(json!([subject, key]).to_string())),
             None => key.to_owned(),
         }
     }
@@ -4126,6 +4130,7 @@ exit /b 0
         let m = manager_for(ws, |c| c.command = Some(test_shell_command()));
         let file = ws.join("client");
         m.set_approval_handler(Arc::new(crate::tools::client::DesktopClientHandler {
+            access_subject: None,
             permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
             endpoint: String::new(),
             file,
@@ -4233,6 +4238,7 @@ exit /b 0
             let m = manager_for(&ws, |c| c.command = Some(test_shell_command()));
             let file = ws.join("client");
             let handler = Arc::new(crate::tools::client::DesktopClientHandler {
+                access_subject: None,
                 permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
                 endpoint: address.clone(),
                 file,

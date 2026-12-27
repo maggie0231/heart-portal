@@ -455,6 +455,7 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let handler = Arc::new(crate::tools::client::DesktopClientHandler {
+            access_subject: None,
             permissions: None,
             file: "client.json".into(),
             endpoint: endpoint.clone(),

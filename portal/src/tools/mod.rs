@@ -60,6 +60,7 @@ mod receipts;
 mod screenshot;
 pub(crate) mod search;
 pub(crate) mod security;
+mod resource_access;
 pub(crate) mod status;
 pub(crate) mod subagent;
 pub(crate) mod text;
@@ -1124,7 +1125,8 @@ impl ToolHost {
                 live_permission_mode = true;
             }
         }
-        let restrict_task = self.approval_task.is_some() && self.client_handler.supervise_subagent().await;
+        let scoped = self.client_handler.access_subject().is_some();
+        let restrict_task = !scoped && self.approval_task.is_some() && self.client_handler.supervise_subagent().await;
         if restrict_task && invocation_config.security.permission_mode == crate::config::PermissionMode::FullAccess {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
             live_permission_mode = true;
@@ -1141,13 +1143,18 @@ impl ToolHost {
             invocation_config.security.permission_mode = crate::config::PermissionMode::Supervised;
         }
         let mut plan = security::plan(&invocation_config, tool_name, &arguments, self.client_handler.is_desktop())?;
+        // Resolve with supervised path semantics even in full access. A mode switch
+        // never skips canonicalization, write preconditions or request receipts.
+        let (scoped_target, previous_file) = if scoped && plan.decision != security::Decision::Deny && !(tool_name=="portal_file_manage" && arguments["action"]=="trash") {
+            self.authorize_resource(tool_name, &arguments, scene_id, &mut invocation_config, &mut plan).await?
+        } else { (None,None) };
         let site_review = if tool_name == "portal_web_fetch" && plan.decision != security::Decision::Deny {
             anyhow::ensure!(arguments["url"].as_str().is_some_and(web::is_safe_url), "URL is not allowed");
             self.review_public_read(&arguments["url"], scene_id).await?
         } else { None };
         if site_review.is_some() { plan.decision = security::Decision::Allow; }
         // Only authenticated chat and task calls can use Desktop resource grants.
-        if !managed && self.client_handler.is_desktop() && plan.impact == crate::permissions::Impact::Modify {
+        if !scoped && !managed && self.client_handler.is_desktop() && plan.impact == crate::permissions::Impact::Modify {
             plan.decision = security::Decision::Confirm;
         }
         // Only an authenticated local invocation can use this subject's mode.
@@ -1242,7 +1249,7 @@ impl ToolHost {
             return Ok(serde_json::json!({"receipt":receipt,"content":[{"type":"text","text":text}]}));
         }
         let replacement = plan.decision == security::Decision::Confirm;
-        let reviewed = if matches!(plan.decision, security::Decision::Ask | security::Decision::Confirm)
+        let reviewed = if scoped_target.is_some() { scoped_target } else if matches!(plan.decision, security::Decision::Ask | security::Decision::Confirm)
             || (plan.decision == security::Decision::Allow && plan.impact == crate::permissions::Impact::Modify) {
             plan.file.as_deref().map(|path| file::ReviewedTarget::capture(path, plan.create_only || (tool_name == "portal_file_manage" && arguments["action"] == "mkdir"))).transpose()?
         } else { None };
@@ -1748,8 +1755,19 @@ impl ToolHost {
                 }
                 Ok(value)
             }
-            "portal_file_write" => file::write_content(&invocation_config, arguments, &commit, reviewed).await,
-            "portal_file_edit" => file::edit_content(&invocation_config, arguments, reviewed, &commit).await,
+            "portal_file_write" | "portal_file_edit" => {
+                let result = if tool_name == "portal_file_write" {
+                    file::write_content(&invocation_config, arguments, &commit, reviewed).await?
+                } else {
+                    file::edit_content(&invocation_config, arguments, reviewed, &commit).await?
+                };
+                if let Some(previous) = previous_file {
+                    let update = serde_json::json!({"committed":{"previous":previous,"path":result["path"]}});
+                    // A stale grant can be requested again. Never retry a committed write.
+                    let _ = self.client_handler.handle_client_command("resource-access", &update.to_string(), scene_id).await;
+                }
+                Ok(result)
+            },
             "portal_screenshot" => {
                 if !self.config.tools.screenshot {
                     anyhow::bail!("portal_screenshot is disabled in configuration");
@@ -1772,6 +1790,7 @@ impl ToolHost {
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
             name if subagent::is_subagent_tool(name) => {
                 let mut submission = submission;
+                submission.chat_spawn = scoped && self.authenticated_relay && name=="portal_subagent_spawn";
                 if name == "portal_subagent_spawn" {
                     if let Some(chat) = &self.chat {
                         submission.access = Some(chat.access.delegated());

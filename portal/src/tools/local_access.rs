@@ -324,6 +324,7 @@ mod tests {
         let file = profile.0.join("registration");
         let permissions = Some(Store::open(&file, subject.repeat(64)).unwrap());
         let mut host = ToolHost::new(&config).with_client_handler(Arc::new(DesktopClientHandler {
+            access_subject: None,
             file,
             permissions,
             endpoint: String::new(),

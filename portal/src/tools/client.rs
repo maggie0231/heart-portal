@@ -419,6 +419,10 @@ fn computer_response(text: &str) -> Result<Value> {
 }
 
 pub trait ClientHandler: Send + Sync {
+    fn access_subject(&self) -> Option<&str> { None }
+    fn task_owner(&self) -> Option<&str> {
+        self.access_subject().or_else(|| self.permissions().map(|store| store.subject()))
+    }
     fn permissions(&self) -> Option<&crate::permissions::Store> { None }
     fn is_desktop(&self) -> bool {
         false
@@ -474,6 +478,7 @@ impl ClientHandler for NoClientHandler {
 /// Desktop publishes a rotating local capability. Re-read it on every call so
 /// a supervised Portal can survive Desktop restarts without retaining a token.
 pub struct DesktopClientHandler {
+    pub(crate) access_subject: Option<String>,
     pub file: PathBuf,
     pub endpoint: String,
     pub(crate) permissions: Option<crate::permissions::Store>,
@@ -503,6 +508,7 @@ fn subagent_allows_full_access(file: &std::path::Path) -> bool {
 }
 
 impl ClientHandler for DesktopClientHandler {
+    fn access_subject(&self) -> Option<&str> { self.access_subject.as_deref() }
     fn supports_computer(&self) -> bool {
         use std::io::Read;
         let mut bytes = Vec::new();
@@ -581,12 +587,16 @@ impl DesktopClientHandler {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(5));
             let client = match verb {
-                "security-approve" | "capability" | "file-trash" | "device-action" | "sandbox-review" => client,
+                "resource-access" | "security-approve" | "capability" | "file-trash" | "device-action" | "sandbox-review" => client,
                 HOME_WEB_COMMAND => client.timeout(std::time::Duration::from_secs(40)),
                 _ => client.timeout(std::time::Duration::from_secs(10)),
             };
             let mut body =
                 serde_json::json!({"verb":verb,"sceneId":scene_id,"endpoint":self.endpoint});
+            if let Some(subject) = &self.access_subject {
+                anyhow::ensure!(registration["resourceAccess"] == 1, "Desktop does not support scoped access");
+                body["accessSubject"] = subject.clone().into();
+            }
             if let Some(task_id) = task_id {
                 anyhow::ensure!(
                     registration["computerProtocol"] == 1,
@@ -937,6 +947,7 @@ mod tests {
         let file =
             std::env::temp_dir().join(format!("portal-computer-{}.json", uuid::Uuid::new_v4()));
         let handler = DesktopClientHandler {
+            access_subject: None,
             file: file.clone(),
             endpoint: "test".into(),
             permissions: None,
@@ -1277,6 +1288,7 @@ mod tests {
         .await
         .unwrap();
         let handler = Arc::new(DesktopClientHandler {
+            access_subject: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
             permissions: None,
@@ -1344,6 +1356,7 @@ mod tests {
         .await
         .unwrap();
         let handler = DesktopClientHandler {
+            access_subject: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
             permissions: None,
@@ -1395,6 +1408,7 @@ mod tests {
         .await
         .unwrap();
         let handler = DesktopClientHandler {
+            access_subject: None,
             permissions: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
