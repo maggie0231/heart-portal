@@ -57,7 +57,6 @@ pub struct ManagedProcess {
     pub output: Arc<AsyncMutex<OutputBuffer>>,
     pub status: Arc<AsyncMutex<ProcessStatus>>,
     pub output_encoding: OutputEncoding,
-    #[cfg(windows)]
     sandboxed: bool,
     /// Set before we signal the process; suppresses the exit callback so
     /// `portal_process kill` and Portal shutdown never wake the being.
@@ -395,7 +394,6 @@ impl ProcessManager {
         let killed = Arc::new(AtomicBool::new(false));
 
         // Register before the exit watcher runs, even for very short commands.
-        #[cfg(windows)]
         let sandboxed = config.security.permission_mode != crate::config::PermissionMode::FullAccess;
         let scene_id = scene_id.map(str::to_owned);
         let proc = ManagedProcess {
@@ -411,7 +409,6 @@ impl ProcessManager {
             output: Arc::clone(&output),
             status: Arc::clone(&status),
             output_encoding,
-            #[cfg(windows)]
             sandboxed,
             killed: Arc::clone(&killed),
             notify: Arc::clone(&notify),
@@ -662,12 +659,17 @@ impl ProcessManager {
         })
     }
 
-    pub async fn write_stdin(&self, session_id: &str, data: &[u8]) -> Result<()> {
+    pub async fn write_stdin(
+        &self,
+        session_id: &str,
+        data: &[u8],
+        check_host: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
         validate_session_id(session_id)?;
         if data.len() > MAX_STDIN_WRITE_BYTES {
             anyhow::bail!("stdin write exceeds max {} bytes", MAX_STDIN_WRITE_BYTES);
         }
-        let (stdin, mut host_mode, output) = {
+        let (stdin, mut host_mode, output, sandboxed) = {
             let guard = self.sessions.lock().await;
             let s = guard
                 .get(session_id)
@@ -675,12 +677,16 @@ impl ProcessManager {
             if s.exited_at.is_some() || matches!(*s.status.lock().await, ProcessStatus::Exited(_)) {
                 anyhow::bail!("Session has exited");
             }
-            (Arc::clone(&s.stdin), s.host_mode.clone(), Arc::clone(&s.output))
+            (Arc::clone(&s.stdin), s.host_mode.clone(), Arc::clone(&s.output), s.sandboxed)
         };
         let write = async {
             let mut stdin = stdin.lock().await;
             let stdin = stdin.as_mut()
                 .ok_or_else(|| anyhow::anyhow!("stdin not available for this session"))?;
+            // Check after waiting for other writers, before handing input to a host process.
+            if !sandboxed {
+                check_host.await?;
+            }
             let offset = output.lock().await.total_written;
             stdin.write_all(data).await?;
             stdin.flush().await?;
@@ -1179,12 +1185,27 @@ mod tests {
         assert!(check["result"].get("exit_code").is_none());
         assert!(!check.to_string().contains("Continue?"));
         assert!(!pm.belongs_to_scene(&info.session_id, Some("room-b")).await);
-        pm.write_stdin(&info.session_id, b"n\n").await.unwrap();
+        pm.write_stdin(&info.session_id, b"n\n", async { Ok(()) }).await.unwrap();
         assert_eq!(wait_for_hits(&server, 2, Duration::from_secs(5)).await, 2);
         let exit = server.hits.lock().unwrap()[1].0.clone();
         assert_eq!(exit["task_id"], info.session_id);
         assert_eq!(exit["result"]["exit_code"], 0);
         assert!(exit["result"]["output"].as_str().unwrap().contains("finished"));
+    }
+
+    #[tokio::test]
+    async fn downgraded_host_rejects_input_but_allows_log_and_stop() {
+        let mut config = crate::config::PortalConfig::default();
+        config.security.permission_mode = crate::config::PermissionMode::FullAccess;
+        config.security.workspace_root = std::env::current_dir().unwrap();
+        let pm = ProcessManager::new(HeartCallback::new());
+        let command = if cfg!(windows) { "set /p answer=" } else { "read answer" };
+        let info = pm.spawn(&config, command, ".", &[]).await.unwrap();
+        let id = &info.session_id;
+        let denied = pm.write_stdin(id, b"test\n", async { anyhow::bail!("downgraded") }).await;
+        assert_eq!(denied.unwrap_err().to_string(), "downgraded");
+        pm.log(id, 0, 1024).await.unwrap();
+        pm.kill(id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1282,7 +1303,7 @@ mod tests {
         let writer = {
             let pm = Arc::clone(&pm);
             let session_id = info.session_id.clone();
-            tokio::spawn(async move { pm.write_stdin(&session_id, &vec![b'x'; 256 * 1024]).await })
+            tokio::spawn(async move { pm.write_stdin(&session_id, &vec![b'x'; 256 * 1024], async { Ok(()) }).await })
         };
         time::sleep(Duration::from_millis(50)).await;
         tokio::time::timeout(Duration::from_secs(2), pm.kill(&info.session_id))

@@ -4131,6 +4131,7 @@ exit /b 0
         let file = ws.join("client");
         m.set_approval_handler(Arc::new(crate::tools::client::DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
             endpoint: String::new(),
             file,
@@ -4239,6 +4240,7 @@ exit /b 0
             let file = ws.join("client");
             let handler = Arc::new(crate::tools::client::DesktopClientHandler {
                 access_subject: None,
+                policy_key: None,
                 permissions: Some(crate::permissions::Store::open(&file, subject.to_owned()).unwrap()),
                 endpoint: address.clone(),
                 file,

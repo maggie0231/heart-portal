@@ -5,7 +5,7 @@ pub(crate) mod operations;
 mod store;
 pub(crate) use store::access::{HostRun, AccessMode};
 pub(crate) use store::devices::{Capability, DeviceChange, SiteRule};
-pub(crate) use store::{file_identity, identity, WorkspaceImport};
+pub(crate) use store::{KitStore, file_identity, identity, WorkspaceImport};
 
 #[derive(Clone, Copy)]
 pub(crate) enum ToolChange<'a> {

@@ -631,19 +631,34 @@ async fn run() -> Result<()> {
         connect_link.as_deref(),
     ) {
         if let Ok(mut endpoint) = url::Url::parse(link) {
+            let access_subject = std::env::var("HEART_PORTAL_ACCESS_SUBJECT").ok().filter(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let managed = std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1");
+            let policy_key = if managed && access_subject.is_some() {
+                endpoint.query_pairs().find(|(key, token)| key == "token" && !token.is_empty())
+                    .map(|(_, token)| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes()))
+            } else { None };
             endpoint.set_query(None);
             endpoint.set_fragment(None);
+            let permissions = if managed {
+                std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
+                    .map(|subject| {
+                        let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
+                        store.device_place = effective_name.clone();
+                        store.bind_workspace(&config.security.workspace_root)
+                    }).transpose()?
+            } else { None };
+            if managed && permissions.is_none() {
+                if let Some(subject) = &access_subject {
+                    tool_host.kit_store = Some(std::sync::Arc::new(permissions::KitStore::open(
+                        std::path::Path::new(&file), subject.clone(),
+                    )?));
+                }
+            }
             tool_host = tool_host.with_client_handler(std::sync::Arc::new(
                 tools::client::DesktopClientHandler {
-                    access_subject: std::env::var("HEART_PORTAL_ACCESS_SUBJECT").ok().filter(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-                    permissions: if std::env::var("HEART_PORTAL_CLIENT_MANAGED").as_deref() == Ok("1") {
-                        std::env::var("HEART_PORTAL_PERMISSION_SUBJECT").ok()
-                            .map(|subject| {
-                                let mut store = permissions::Store::open(std::path::Path::new(&file), subject)?;
-                                store.device_place = effective_name.clone();
-                                store.bind_workspace(&config.security.workspace_root)
-                            }).transpose()?
-                    } else { None },
+                    access_subject,
+                    policy_key,
+                    permissions,
                     file: file.into(),
                     endpoint: endpoint.as_str().trim_end_matches('/').to_string(),
                 },

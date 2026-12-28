@@ -29,7 +29,7 @@ fn session_row(s: SessionInfo) -> Value {
     })
 }
 
-pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, arguments: Value, submission: Option<&str>) -> Result<Value> {
+pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, arguments: Value, submission: Option<&str>, client: &dyn super::client::ClientHandler) -> Result<Value> {
     let action = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -112,7 +112,14 @@ pub async fn handle(process_manager: &Arc<ProcessManager>, scene: Option<&str>, 
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Missing 'data' for write"))?;
             process_manager
-                .write_stdin(session_id, data.as_bytes())
+                .write_stdin(session_id, data.as_bytes(), async {
+                    if client.access_subject().is_some() {
+                        let query = serde_json::json!({"tool":"portal_process","targets":[]});
+                        let mode = client.handle_client_command("resource-access", &query.to_string(), scene).await?;
+                        anyhow::ensure!(mode == "full-access", "Full access is required for input to this host process");
+                    }
+                    Ok(())
+                })
                 .await?;
             Ok(serde_json::json!({
                 "content": [{ "type": "text", "text": "ok" }],

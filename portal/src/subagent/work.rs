@@ -630,8 +630,22 @@ async fn permissions(State(state):State<WorkState>, headers:HeaderMap, Json(comm
     authorize(&state,&headers)?;
     let manager=&state.host.subagent;
     let handler=manager.handler();
+    let subject = headers.get("x-portal-subject").and_then(|h| h.to_str().ok());
+    if let Some(kits) = &state.host.kit_store {
+        if subject != Some(kits.subject.as_str()) {
+            return Err(failure("Portal account changed"));
+        }
+        // Only Kit inventory and the individual app switch use this Desktop policy.
+        let update = match &command {
+            PermissionCommand::LocalTools { kind } if kind == "kit" => None,
+            PermissionCommand::SetLocalTool { kind, id, revision, enabled } if kind == "kit" =>
+                Some((id.as_str(), *revision, crate::permissions::ToolChange::App(*enabled))),
+            _ => return Err(failure("Managed permissions unavailable")),
+        };
+        return state.host.local_tools("kit", update).await.map(Json).map_err(failure);
+    }
     let store=handler.permissions().ok_or_else(||failure("Managed permissions unavailable"))?;
-    if headers.get("x-portal-subject").and_then(|h|h.to_str().ok())!=Some(store.subject()) {
+    if subject != Some(store.subject()) {
         return Err(failure("Portal account changed"));
     }
     let value=match command {
@@ -938,6 +952,7 @@ mod tests {
         let file = root.join("client");
         let handler = crate::tools::client::DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             permissions: Some(crate::permissions::Store::open(&file, "c".repeat(64)).unwrap()),
             file,
             endpoint: format!("http://{address}"),

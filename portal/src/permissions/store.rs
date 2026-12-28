@@ -395,29 +395,68 @@ impl Request {
     }
 }
 
-impl Store {
+const TOOL_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS tool_migrations(subject TEXT, catalog TEXT, PRIMARY KEY(subject,catalog));
+            CREATE TABLE IF NOT EXISTS tool_choices(subject TEXT, slot TEXT, installation TEXT NOT NULL,
+                enabled INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(subject,slot));
+            CREATE TABLE IF NOT EXISTS disabled_kit_tools(subject TEXT, installation TEXT, tool TEXT,
+                PRIMARY KEY(subject,installation,tool));";
+
+// The current Desktop manages Kits independently of the legacy file and device policies.
+pub(crate) struct KitStore {
+    pub subject: String,
+    db: Mutex<Connection>,
+}
+
+impl KitStore {
     pub fn open(registration: &Path, subject: String) -> Result<Self> {
+        let (_, dir) = permission_directory(registration, &subject)?;
+        let db = Connection::open(dir.join("permissions.sqlite3"))?;
+        db.execute_batch(TOOL_SCHEMA)?;
+        Ok(Self { subject, db: Mutex::new(db) })
+    }
+
+    pub fn catalog(&self) -> ToolCatalog<'_> {
+        ToolCatalog { subject: &self.subject, db: &self.db }
+    }
+}
+
+pub(crate) struct ToolCatalog<'a> {
+    pub subject: &'a str,
+    db: &'a Mutex<Connection>,
+}
+
+fn permission_directory(registration: &Path, subject: &str) -> Result<(PathBuf, PathBuf)> {
+    ensure!(
+        subject.len() == 64 && subject.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Invalid permission subject"
+    );
+    let profile = registration
+        .parent()
+        .context("Missing profile")?
+        .canonicalize()?;
+    let dir = profile.join("permissions");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(windows)]
+    crate::windows_private::protect_directory(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
         ensure!(
-            subject.len() == 64 && subject.bytes().all(|c| c.is_ascii_hexdigit()),
-            "Invalid permission subject"
+            dir.symlink_metadata()?.is_dir(),
+            "Invalid permission directory"
         );
-        let profile = registration
-            .parent()
-            .context("Missing profile")?
-            .canonicalize()?;
-        let dir = profile.join("permissions");
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(windows)]
-        crate::windows_private::protect_directory(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                dir.symlink_metadata()?.is_dir(),
-                "Invalid permission directory"
-            );
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok((profile, dir))
+}
+
+impl Store {
+    pub fn catalog(&self) -> ToolCatalog<'_> {
+        ToolCatalog { subject: &self.subject, db: &self.db }
+    }
+
+    pub fn open(registration: &Path, subject: String) -> Result<Self> {
+        let (profile, dir) = permission_directory(registration, &subject)?;
         let owner = File::options()
             .read(true)
             .write(true)
@@ -444,11 +483,6 @@ impl Store {
                 subject TEXT, id TEXT, blocked INTEGER NOT NULL DEFAULT 0, last_used INTEGER, last_task TEXT,
                 PRIMARY KEY(subject,id), FOREIGN KEY(subject,id) REFERENCES file_grants(subject,id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS device_settings(subject TEXT PRIMARY KEY, policy TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS tool_migrations(subject TEXT, catalog TEXT, PRIMARY KEY(subject,catalog));
-            CREATE TABLE IF NOT EXISTS tool_choices(subject TEXT, slot TEXT, installation TEXT NOT NULL,
-                enabled INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(subject,slot));
-            CREATE TABLE IF NOT EXISTS disabled_kit_tools(subject TEXT, installation TEXT, tool TEXT,
-                PRIMARY KEY(subject,installation,tool));
             CREATE TABLE IF NOT EXISTS operation_grants(
                 subject TEXT, scope BLOB, ceiling INTEGER NOT NULL, PRIMARY KEY(subject,scope));
             CREATE TABLE IF NOT EXISTS operation_details(
@@ -462,6 +496,7 @@ impl Store {
                 snapshot TEXT, PRIMARY KEY(subject,id));
             CREATE UNIQUE INDEX IF NOT EXISTS outstanding ON operations(subject,task,target)
                 WHERE state IN ('pending','approved','attempt','unknown','created','denied');")?;
+        db.execute_batch(TOOL_SCHEMA)?;
         db.execute("INSERT OR IGNORE INTO subjects VALUES (?1,0)", [&subject])?;
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('operation_details') WHERE name='label')",
@@ -517,6 +552,9 @@ impl Store {
         )?)
     }
 
+}
+
+impl ToolCatalog<'_> {
     // Tool settings have independent revisions. Editing one must not invalidate
     // file approvals or the user's open settings for another installation.
     pub(crate) fn tool_choices(
@@ -604,7 +642,9 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
 
+impl Store {
     pub fn subject(&self) -> &str {
         &self.subject
     }

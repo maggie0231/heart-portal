@@ -322,7 +322,15 @@ final class DesktopSession {
         guard !ScreenLock.isLocked() else { throw ComputerError.screenLocked }
         var params = input
         params["noScreenshot"] = .bool(input["screenshot"]?.bool != true)
-        if operation == "computer.apps" { return ["apps": listApps().map(renderListedApp)] }
+        if operation == "computer.apps" {
+            if input["identify"]?.bool == true, let query = input["launch"]?.string {
+                guard let url = installedApplicationURL(query), let bundleId = Bundle(url: url)?.bundleIdentifier else {
+                    throw ComputerError.coded("app_not_found", "No installed application matches this name.")
+                }
+                return ["apps": [["name": query, "pid": 0, "bundle_id": bundleId]]]
+            }
+            return ["apps": listApps().map(renderListedApp)]
+        }
         if operation == "computer.windows" { return try listWindows(params: params) }
         issued.removeAll { Date().timeIntervalSince($0.created) > 120 || $0.snapshot.app.app.isTerminated }
         defer { last = nil }

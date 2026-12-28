@@ -197,6 +197,90 @@ async fn desktop_rejects_legacy_mode_responses_and_capture() {
 }
 
 #[tokio::test]
+async fn scoped_file_create_only_proposes_folder_access_for_new_ordinary_files() {
+    #[derive(Default)]
+    struct Desktop(Mutex<Vec<Value>>);
+    impl ClientHandler for Desktop {
+        fn is_desktop(&self) -> bool { true }
+        fn access_subject(&self) -> Option<&str> { Some("fixture") }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            assert_eq!(verb, "resource-access");
+            let request: Value = serde_json::from_str(args).unwrap();
+            self.0.lock().unwrap().extend(request["targets"].as_array().unwrap().iter().cloned());
+            Box::pin(async { anyhow::bail!("stop before writing") })
+        }
+    }
+    let (root, config) = fixture(PermissionMode::Supervised);
+    let desktop = Arc::new(Desktop::default());
+    let host = ToolHost::new(&config).with_client_handler(desktop.clone());
+    std::fs::write(root.0.join("existing.txt"), "original").unwrap();
+    for (name, exclusive, create, sensitive, level) in [
+        ("report.txt", false, true, false, "write"),
+        ("existing.txt", false, false, false, "write"),
+        ("existing.txt", true, false, false, "write"),
+        (".env", false, false, true, "write"),
+        ("mcp.toml", false, false, false, "manage"),
+        (".git/config", true, false, false, "manage"),
+    ] {
+        let args = json!({"path":root.0.join(name),"content":"new","create_only":exclusive,"create":true});
+        let error = host.call("portal_file_write", args).await.unwrap_err();
+        assert!(error.to_string().contains("stop before writing"), "{name}: {error}");
+        let target = desktop.0.lock().unwrap().pop().unwrap();
+        assert_eq!(target["create"], create, "{name}");
+        assert_eq!(target["sensitive"], sensitive, "{name}");
+        assert_eq!(target["level"], level, "{name}");
+    }
+    for (name, level) in [("existing.txt", "write"), ("mcp.toml", "manage"), (".env", "write")] {
+        let path = root.0.join(name);
+        std::fs::write(&path, "original").unwrap();
+        let args = json!({"path":path,"content":"extra","append":true});
+        host.call("portal_file_write", args).await.unwrap_err();
+        let target = desktop.0.lock().unwrap().pop().unwrap();
+        assert_eq!(target["level"], level, "{name}");
+        assert_eq!(target["create"], false);
+    }
+    for (name, level) in [("report.txt", "write"), ("portal.toml", "manage")] {
+        let args = json!({"action":"move","path":root.0.join("existing.txt"),"destination":root.0.join(name)});
+        host.call("portal_file_manage", args).await.unwrap_err();
+        let mut targets = desktop.0.lock().unwrap();
+        assert_eq!(targets.pop().unwrap()["level"], level, "{name}");
+        assert_eq!(targets.pop().unwrap()["level"], "manage");
+    }
+}
+
+#[tokio::test]
+async fn scoped_subagent_setup_only_requests_actual_changes() {
+    struct Desktop;
+    impl ClientHandler for Desktop {
+        fn is_desktop(&self) -> bool { true }
+        fn access_subject(&self) -> Option<&str> { Some("fixture") }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, _: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            assert_eq!(verb, "resource-access");
+            assert!(!args.contains("private-value"));
+            let request: Value = serde_json::from_str(args).unwrap();
+            Box::pin(async move { anyhow::bail!("blocked: {}", request["setup"].as_str().unwrap()) })
+        }
+    }
+    let (_f, mut config) = fixture(PermissionMode::Supervised);
+    config.subagent.enabled = true;
+    config.subagent.inherit_model = false;
+    config.subagent.command = Some(vec![std::env::current_exe().unwrap().display().to_string()]);
+    let host = ToolHost::new(&config).with_client_handler(Arc::new(Desktop));
+    host.call("portal_subagent_setup", json!({})).await.unwrap();
+    let change = json!({"api_key":"private-value"});
+    let error = host.call("portal_subagent_setup", change.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("blocked: configure"), "{error}");
+    config.subagent.command = Some(vec![config.security.workspace_root.join("missing").display().to_string()]);
+    let host = ToolHost::new(&config).with_client_handler(Arc::new(Desktop));
+    for (args, effect) in [(json!({}), "install"), (change, "install-and-configure")] {
+        let error = host.call("portal_subagent_setup", args).await.unwrap_err();
+        assert_eq!(error.to_string(), format!("blocked: {effect}"));
+    }
+}
+
+#[tokio::test]
 async fn remote_subagent_setup_still_requires_approval() {
     for mode in [PermissionMode::ReadOnly, PermissionMode::Supervised] {
         let (_f, config) = fixture(mode);
@@ -334,6 +418,39 @@ async fn protected_configuration_requires_explicit_approval_and_disabled_tools_s
     let host = ToolHost::new(&config).with_client_handler(approver.clone());
     assert!(host.call("portal_file_write", json!({"path":"notes.txt","content":"no"})).await.is_err());
     assert_eq!(approver.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn desktop_mcp_startup_checks_live_access_without_requesting_approval() {
+    struct Desktop(&'static str);
+    impl ClientHandler for Desktop {
+        fn is_desktop(&self) -> bool { true }
+        fn access_subject(&self) -> Option<&str> { Some("fixture") }
+        fn handle_client_command<'a>(&'a self, verb: &'a str, args: &'a str, scene: Option<&'a str>)
+            -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
+            assert_eq!(verb, "resource-access");
+            assert_eq!(serde_json::from_str::<Value>(args).unwrap(), json!({"tool":"portal_status","targets":[]}));
+            assert!(scene.is_none());
+            Box::pin(async move { Ok(json!({"mode":self.0}).to_string()) })
+        }
+    }
+    let (_f, mut config) = fixture(PermissionMode::Supervised);
+    let tools = config.security.workspace_root.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    // A parse failure proves discovery ran without starting a process.
+    std::fs::write(tools.join("mcp.toml"), "invalid toml = [").unwrap();
+    let host = |config: &PortalConfig, mode| ToolHost::new(config).with_client_handler(Arc::new(Desktop(mode)));
+    let full = host(&config, "full-access");
+    assert!(full.load_custom_tools().await.is_err());
+    assert_eq!(full.config.security.permission_mode, PermissionMode::Supervised);
+    std::fs::write(tools.join("mcp.toml"), "servers = []").unwrap();
+    assert_eq!(full.load_custom_tools().await.unwrap(), 0);
+    assert!(host(&config, "unknown").load_custom_tools().await.is_err());
+    std::fs::write(tools.join("mcp.toml"), "invalid toml = [").unwrap();
+    config.security.permission_mode = PermissionMode::FullAccess;
+    assert_eq!(host(&config, "supervised").load_custom_tools().await.unwrap(), 0);
+    config.tools.custom_tools_enabled = false;
+    assert_eq!(host(&config, "full-access").load_custom_tools().await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -922,6 +1039,7 @@ async fn mode_status_follows_actual_execution_and_switch() -> Result<()> {
         let auth = &status["authorization"];
         assert_eq!(status["capabilities"]["kit_isolation"]["exec_can_manage_host"], full && enabled);
         assert_eq!(auth["permission_mode"], if full {"FullAccess"} else {"Supervised"});
+        assert_eq!(auth["custom_mcp_startup"], if full {"automatic"} else {"explicit-tools-reload-approval-required"});
         if enabled && !full {
             assert_eq!(auth["command_network"], "offline");
             assert_eq!(auth["approval_scope"], "resource-and-task");
@@ -1047,7 +1165,7 @@ async fn mode_downgrade_interrupts_queued_input_to_existing_session() -> Result<
     let pm = &host.process_manager;
     let info = pipe_session(&root, &host, &handler, &meta).await?;
     let data = vec![b'a'; 256*1024];
-    let blocking = pm.write_stdin(&info.session_id,&data);
+    let blocking = pm.write_stdin(&info.session_id,&data, async { Ok(()) });
     tokio::pin!(blocking);
     assert!(tokio::time::timeout(std::time::Duration::from_millis(100),&mut blocking).await.is_err());
     handler.0.change_access_mode(0,true).await?;

@@ -44,24 +44,25 @@ fn location(path: &Path) -> Result<(std::path::PathBuf, String)> {
 
 impl ToolHost {
     pub(crate) async fn initialize_local_tools(&mut self) -> bool {
-        if self.client_handler.permissions().is_none() {
+        if self.client_handler.permissions().is_some() {
+            self.legacy_tools = Some((
+                self.config.kits_enabled,
+                self.config.tools.custom_tools_enabled,
+            ));
+            self.config.kits_enabled = true;
+            self.config.tools.custom_tools_enabled = true;
+        } else if self.kit_store.is_none() {
             return self.config.kits_enabled;
         }
-        self.legacy_tools = Some((
-            self.config.kits_enabled,
-            self.config.tools.custom_tools_enabled,
-        ));
-        self.config.kits_enabled = true;
-        self.config.tools.custom_tools_enabled = true;
         // Never retain an unfiltered registry on migration failure.
         self.kits = KitManager::new(vec![]);
         if self.refresh_kits(false).await.is_err() {
             tracing::warn!("Kit permissions unavailable");
         }
-        if self.configured_servers(None).await.is_err() {
+        if self.legacy_tools.is_some() && self.configured_servers(None).await.is_err() {
             tracing::warn!("Custom tool permissions unavailable");
         }
-        true
+        self.config.kits_enabled
     }
 
     pub(super) fn kit_choices(
@@ -69,13 +70,14 @@ impl ToolHost {
         scan: &mut KitScan,
         update: ToolUpdate<'_>,
     ) -> Result<Vec<ToolChoice>> {
-        let Some((legacy, _)) = self.legacy_tools else {
+        let (store, legacy) = if let Some(store) = &self.kit_store {
+            // The runtime switch stays independent and is never migrated into app choices.
+            (store.catalog(), true)
+        } else if let Some((legacy, _)) = self.legacy_tools {
+            (self.client_handler.permissions().context("Missing tool permission store")?.catalog(), legacy)
+        } else {
             return Ok(vec![]);
         };
-        let store = self
-            .client_handler
-            .permissions()
-            .context("Missing tool permission store")?;
         let dir = loader::kits_dir(&self.config);
         let catalog = hash(("kit", &dir))?;
         let mut choices = vec![];
@@ -89,7 +91,7 @@ impl ToolHost {
                 None
             };
             let mut item = choice(
-                store.subject(),
+                store.subject,
                 slot,
                 (path, object, source, &kit.manifest, &kit.command),
             )?;
@@ -131,22 +133,25 @@ impl ToolHost {
         let root = self.config.security.workspace_root.clone();
         let configs =
             tokio::task::spawn_blocking(move || CustomToolHost::configured(&root)).await??;
-        let Some((_, legacy)) = self.legacy_tools else {
+        let store = self.client_handler.permissions();
+        let subject = if let Some(store) = &self.kit_store {
+            store.subject.as_str()
+        } else if let Some(store) = store {
+            store.subject()
+        } else {
             return Ok((configs, vec![]));
         };
-        let store = self
-            .client_handler
-            .permissions()
-            .context("Missing tool permission store")?;
         let catalog = hash(("custom", &self.config.security.workspace_root))?;
         let mut choices = vec![];
         for cfg in &configs {
             let folder = location(cfg.cwd.as_deref().context("Missing tools directory")?)?;
             let env: BTreeMap<_, _> = cfg.env.iter().collect();
             let slot = hash((&catalog, &cfg.name))?;
-            choices.push(choice(store.subject(), slot, (folder, &cfg.command, env))?);
+            choices.push(choice(subject, slot, (folder, &cfg.command, env))?);
         }
-        store.tool_choices(&catalog, legacy, true, &mut choices, update)?;
+        if let (Some(store), Some((_, legacy))) = (store, self.legacy_tools) {
+            store.catalog().tool_choices(&catalog, legacy, true, &mut choices, update)?;
+        }
         Ok((configs, choices))
     }
 
@@ -176,27 +181,28 @@ impl ToolHost {
         tokio::task::spawn_blocking(move || loader::scan_kits_from_dir(&dir)).await?
     }
 
+    pub(super) async fn configured_apps(&self) -> Result<Vec<(String,String)>> {
+        let (configs, choices) = self.configured_servers(None).await?;
+        Ok(configs.into_iter().zip(choices).filter(|(_, c)| c.enabled)
+            .map(|(cfg, item)| (cfg.name, item.permit())).collect())
+    }
+
     pub(super) async fn reload_scope(&self) -> Result<Vec<String>> {
-        let (_, choices) = self.configured_servers(None).await?;
-        Ok(choices
-            .into_iter()
-            .filter(|item| item.enabled)
-            .map(|item| item.permit())
-            .collect())
+        Ok(self.configured_apps().await?.into_iter().map(|(_, permit)| permit).collect())
     }
 
     pub(super) async fn start_custom(&self, expected: Option<&[String]>) -> Result<usize> {
         let mut changed = self.custom_changes.subscribe();
         let (mut configs, choices) = self.configured_servers(None).await?;
         let mut permits = std::collections::HashMap::new();
-        if self.legacy_tools.is_some() {
+        if self.legacy_tools.is_some() || self.kit_store.is_some() {
             let current: Vec<_> = choices
                 .iter()
                 .filter(|item| item.enabled)
                 .map(|item| item.permit())
                 .collect();
             ensure!(
-                Some(current.as_slice()) == expected,
+                (self.legacy_tools.is_none() && expected.is_none()) || Some(current.as_slice()) == expected,
                 "Configured tools changed since approval"
             );
             let mut decisions = choices.into_iter();
@@ -217,7 +223,7 @@ impl ToolHost {
     }
 
     pub(crate) async fn local_tools(&self, kind: &str, update: ToolUpdate<'_>) -> Result<Value> {
-        ensure!(self.legacy_tools.is_some(), "Missing tool permission store");
+        ensure!(self.legacy_tools.is_some() || (kind == "kit" && self.kit_store.is_some()), "Missing tool permission store");
         let mut rows = vec![];
         match kind {
             "kit" => {
@@ -241,7 +247,7 @@ impl ToolHost {
                     rows.push(json!({"kind":kind,"choice":item,"name":kit.manifest.name,"directory":kit.kit_dir,
                         "version":kit.manifest.version,"available":ready,"tools":tools}));
                 }
-                if update.is_some() {
+                if update.is_some() && self.config.kits_enabled {
                     Self::apply_kit_tools(&mut scan, &choices);
                     self.kits.refresh_kits_target(scan, false, None).await;
                     self.notify_tools_changed();
@@ -278,11 +284,14 @@ impl ToolHost {
     // Bind the decision to the exact route before asking. A disable/re-enable
     // cycle changes its revision even if the name and the contract are identical.
     pub(super) async fn external_permit(&self, name: &str) -> Result<Option<LocalOperation>> {
-        if self.legacy_tools.is_none() || name.replace('-', "_").starts_with("portal_") {
+        if (self.legacy_tools.is_none() && self.kit_store.is_none()) || name.replace('-', "_").starts_with("portal_") {
             return Ok(None);
         }
         let kit = self.kits.resolve_tool(name).await;
         let count = self.custom.tool_match_count(name).await + usize::from(kit.is_some());
+        if self.legacy_tools.is_none() && count == 0 {
+            return Ok(None);
+        }
         ensure!(count == 1, "Unknown, disabled or ambiguous external tool");
         let operation = if let Some((app, operation)) = kit {
             let (permit, tool) = self
@@ -325,6 +334,7 @@ mod tests {
         let permissions = Some(Store::open(&file, subject.repeat(64)).unwrap());
         let mut host = ToolHost::new(&config).with_client_handler(Arc::new(DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             file,
             permissions,
             endpoint: String::new(),
@@ -416,6 +426,60 @@ mod tests {
             .local_tools("kit", Some((id, 5, disable)))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn desktop_switch_preserves_tool_exclusions_and_runtime_policy() {
+        let root = TestKits::new();
+        let kits = TestKits::new();
+        kits.install("notes", "PORTAL_TEST_KIT_TOKEN=test");
+        kits.install("other", "PORTAL_TEST_KIT_TOKEN=test");
+        let file = root.0.join("registration");
+        let mut config = PortalConfig::default();
+        config.kits_dir = Some(kits.0.to_str().unwrap().to_owned());
+        config.kits_enabled = true;
+        config.tools.custom_tools_enabled = false;
+        config.security.permission_mode = crate::config::PermissionMode::FullAccess;
+        let open_host = |config: &PortalConfig, subject: &str| {
+            let mut host = ToolHost::new(config);
+            host.kit_store = Some(Arc::new(crate::permissions::KitStore::open(&file, subject.repeat(64)).unwrap()));
+            host
+        };
+        let mut host = open_host(&config, "a");
+        assert!(host.initialize_local_tools().await);
+        assert!(!host.config.tools.custom_tools_enabled);
+        assert!(host.local_tools("custom", None).await.is_err());
+        let rows = host.local_tools("kit", None).await.unwrap();
+        let notes = rows.as_array().unwrap().iter().find(|r| r["name"] == "notes").unwrap();
+        let id = notes["choice"]["id"].as_str().unwrap();
+        let old = host.external_permit("notes_ping").await.unwrap().unwrap();
+        host.local_tools("kit", Some((id, 0, ToolChange::App(false)))).await.unwrap();
+        host.refresh_kits(true).await.unwrap();
+        assert!(host.kits.resolve_tool("notes_ping").await.is_none());
+        assert!(host.kits.resolve_tool("other_ping").await.is_some());
+        assert!(host.verify_installation(Some("notes"), &old.permit).await.is_err());
+        drop(host);
+        let mut other = open_host(&config, "b");
+        other.initialize_local_tools().await;
+        assert!(other.kits.resolve_tool("notes_ping").await.is_some());
+        drop(other);
+        let mut host = open_host(&config, "a");
+        host.initialize_local_tools().await;
+        assert!(host.kits.resolve_tool("notes_ping").await.is_none());
+        assert!(host.local_tools("kit", Some((id, 0, ToolChange::App(true)))).await.is_err());
+        host.local_tools("kit", Some((id, 1, ToolChange::App(true)))).await.unwrap();
+        assert!(host.kits.resolve_tool("notes_ping").await.is_some());
+        let ping = ["ping".to_string()];
+        host.local_tools("kit", Some((id, 2, ToolChange::Tools(&ping, false)))).await.unwrap();
+        host.local_tools("kit", Some((id, 3, ToolChange::App(false)))).await.unwrap();
+        drop(host);
+        config.kits_enabled = false;
+        let mut host = open_host(&config, "a");
+        assert!(!host.initialize_local_tools().await);
+        let rows = host.local_tools("kit", Some((id, 4, ToolChange::App(true)))).await.unwrap();
+        let notes = rows.as_array().unwrap().iter().find(|r| r["name"] == "notes").unwrap();
+        assert_eq!(notes["tools"][0]["enabled"], false);
+        assert!(host.kits.resolve_tool("other_ping").await.is_none());
     }
 
     #[tokio::test]

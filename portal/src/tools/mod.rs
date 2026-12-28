@@ -119,6 +119,7 @@ pub struct ToolHost {
     client_handler: Arc<dyn client::ClientHandler>,
     custom: CustomToolHost,
     kits: KitManager,
+    pub(crate) kit_store: Option<Arc<crate::permissions::KitStore>>,
     legacy_tools: Option<(bool,bool)>,
     pub process_manager: Arc<ProcessManager>,
     /// The being's native sub-agent. Always present; unavailable when pi is
@@ -184,6 +185,7 @@ impl ToolHost {
             client_handler: Arc::new(client::NoClientHandler),
             custom: CustomToolHost::new(),
             kits: KitManager::new(loaded_kits),
+            kit_store: None,
             legacy_tools: None,
             process_manager: Arc::new(ProcessManager::new(callback.clone())),
             subagent: SubagentManager::new(config, callback.clone()),
@@ -287,10 +289,22 @@ impl ToolHost {
 
     /// Load custom tools from workspace/tools/mcp.toml
     pub async fn load_custom_tools(&self) -> Result<usize> {
+        use crate::config::PermissionMode;
         let _guard = self.custom_reload_lock.lock().await;
         // Workspace code must not execute merely because a restricted Portal starts.
         // portal_tools_reload supplies the explicit host-operation approval instead.
-        if self.legacy_tools.is_some() || !self.config.tools.custom_tools_enabled || self.config.security.permission_mode != crate::config::PermissionMode::FullAccess {
+        let mode = self.config.security.permission_mode;
+        if self.legacy_tools.is_some() || !self.config.tools.custom_tools_enabled || mode == PermissionMode::ReadOnly {
+            return Ok(0);
+        }
+        // Managed services start supervised even when the current owner allows full access.
+        // Check only for this startup, without changing the mode of subsequent calls.
+        let full_access = if self.client_handler.access_subject().is_some() {
+            matches!(self.desktop_access_status(None).await?, Some((PermissionMode::FullAccess, _)))
+        } else {
+            mode == PermissionMode::FullAccess
+        };
+        if !full_access {
             return Ok(0);
         }
         let count = self.start_custom(None).await?;
@@ -365,7 +379,7 @@ impl ToolHost {
         // credentials/manifests just applied by an explicit reload.
         let _guard = self.kit_refresh_lock.lock().await;
         let mut fresh = self.scan_local_kits().await?;
-        if self.legacy_tools.is_some() {
+        if self.kit_store.is_some() || self.legacy_tools.is_some() {
             let choices = self.kit_choices(&mut fresh, None)?;
             Self::apply_kit_tools(&mut fresh, &choices);
         }
@@ -1093,9 +1107,10 @@ impl ToolHost {
         }
         let mut changes = self.subscribe_tools_changed();
         let local = self.external_permit(tool_name).await?;
-        let reload = if self.legacy_tools.is_some() && tool_name=="portal_tools_reload" {
-            Some(self.reload_scope().await?)
-        } else {None};
+        let reload_apps = if (self.legacy_tools.is_some() || self.kit_store.is_some()) && tool_name=="portal_tools_reload" {
+            Some(self.configured_apps().await?)
+        } else { None };
+        let reload: Option<Vec<String>> = reload_apps.as_ref().map(|apps| apps.iter().map(|(_, permit)| permit.clone()).collect());
         let managed = store.is_some() && (self.delivery.is_some() || self.chat.is_some());
         let mut invocation_config = self.config.clone();
         if let (Some(chat), Some(store)) = (&self.chat, store) {
@@ -1146,7 +1161,8 @@ impl ToolHost {
         // Resolve with supervised path semantics even in full access. A mode switch
         // never skips canonicalization, write preconditions or request receipts.
         let (scoped_target, previous_file) = if scoped && plan.decision != security::Decision::Deny && !(tool_name=="portal_file_manage" && arguments["action"]=="trash") {
-            self.authorize_resource(tool_name, &arguments, scene_id, &mut invocation_config, &mut plan).await?
+            let apps = reload_apps.unwrap_or_else(|| local.iter().map(|op| (op.app.clone(), op.permit.clone())).collect());
+            self.authorize_resource(tool_name, &arguments, scene_id, &mut invocation_config, &mut plan, &apps).await?
         } else { (None,None) };
         let site_review = if tool_name == "portal_web_fetch" && plan.decision != security::Decision::Deny {
             anyhow::ensure!(arguments["url"].as_str().is_some_and(web::is_safe_url), "URL is not allowed");
@@ -1685,7 +1701,13 @@ impl ToolHost {
                 arguments.is_null() || arguments.as_object().is_some_and(|args| args.is_empty()),
                 "portal_status takes no arguments"
             );
-            if let Some(store) = store.filter(|_| self.client_handler.is_desktop()
+            if scoped {
+                let Some((mode, allow_exec)) = self.desktop_access_status(scene_id).await? else {
+                    return self.unverified_status();
+                };
+                invocation_config.security.permission_mode = mode;
+                invocation_config.tools.exec &= allow_exec;
+            } else if let Some(store) = store.filter(|_| self.client_handler.is_desktop()
                 && (self.authenticated_relay || self.delivery.is_some())
                 && invocation_config.security.permission_mode == crate::config::PermissionMode::Supervised)
             {
@@ -1730,7 +1752,6 @@ impl ToolHost {
         };
         // Built-in tools
         match tool_name {
-            "portal_file_manage" => file::manage(&invocation_config, arguments).await,
             "portal_file_copy" => file::copy(&invocation_config, arguments, destination.as_deref(), reviewed_destination.as_ref(), &commit).await,
             "portal_exec" => {
                 if let Some(run) = &mut host_run { run.submission = process_task.map(str::to_owned); }
@@ -1743,9 +1764,9 @@ impl ToolHost {
                     if let Some(access) = &mut input_access { let _ = access.changed().await; }
                     else { std::future::pending::<()>().await; }
                 } => anyhow::bail!("Command input revoked. Delivery may be partial. Check the process before continuing. Do not replay."),
-                result = process::handle(&self.process_manager, scene_id, arguments, process_task) => result,
+                result = process::handle(&self.process_manager, scene_id, arguments, process_task, self.client_handler.as_ref()) => result,
             },
-            "portal_process" => process::handle(&self.process_manager, scene_id, arguments, process_task).await,
+            "portal_process" => process::handle(&self.process_manager, scene_id, arguments, process_task, self.client_handler.as_ref()).await,
             "portal_file_read" | "portal_file_list" | "portal_search" => {
                 let value = commit.read(&invocation_config, tool_name, arguments).await?;
                 if let (Some(_), Some(grant)) = (&self.chat, sandbox_grant) {
@@ -1755,14 +1776,21 @@ impl ToolHost {
                 }
                 Ok(value)
             }
-            "portal_file_write" | "portal_file_edit" => {
-                let result = if tool_name == "portal_file_write" {
+            "portal_file_manage" | "portal_file_write" | "portal_file_edit" => {
+                let result = if tool_name == "portal_file_manage" {
+                    file::manage(&invocation_config, arguments).await?
+                } else if tool_name == "portal_file_write" {
                     file::write_content(&invocation_config, arguments, &commit, reviewed).await?
                 } else {
                     file::edit_content(&invocation_config, arguments, reviewed, &commit).await?
                 };
                 if let Some(previous) = previous_file {
-                    let update = serde_json::json!({"committed":{"previous":previous,"path":result["path"]}});
+                    let path = match tool_name {
+                        "portal_file_manage" if result["receipt"]["action"] == "move" => &result["receipt"]["destination"],
+                        "portal_file_manage" => &result["receipt"]["path"],
+                        _ => &result["path"],
+                    };
+                    let update = serde_json::json!({"committed":{"previous":previous,"path":path}});
                     // A stale grant can be requested again. Never retry a committed write.
                     let _ = self.client_handler.handle_client_command("resource-access", &update.to_string(), scene_id).await;
                 }
@@ -1790,7 +1818,12 @@ impl ToolHost {
             "portal_oauth_authorize" => oauth::authorize(arguments).await,
             name if subagent::is_subagent_tool(name) => {
                 let mut submission = submission;
-                submission.chat_spawn = scoped && self.authenticated_relay && name=="portal_subagent_spawn";
+                // Continue and retry create fresh Pi task IDs. Only bind them when
+                // handle_submission can verify the caller's scene against the task.
+                submission.chat_spawn = scoped && self.authenticated_relay
+                    && (name == "portal_subagent_spawn"
+                        || (name == "portal_subagent_control" && scene_id.is_some()
+                            && matches!(arguments["action"].as_str(), Some("continue" | "retry"))));
                 if name == "portal_subagent_spawn" {
                     if let Some(chat) = &self.chat {
                         submission.access = Some(chat.access.delegated());

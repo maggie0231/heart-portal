@@ -8,6 +8,35 @@ use std::{borrow::Cow, future::Future, path::PathBuf, pin::Pin};
 pub const HOME_WEB_COMMAND: &str = "home-web";
 const MAX_COMPUTER_SCREENSHOT_BASE64: usize = 1_200_000;
 
+// A live, reused or inaccessible PID is never evidence of a Desktop exit.
+fn desktop_exited(registration: &Value) -> bool {
+    let Some(pid) = registration["pid"].as_u64().filter(|id| (1..=i32::MAX as u64).contains(id)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        (unsafe { libc::kill(pid as i32, 0) == -1 })
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+            Storage::FileSystem::SYNCHRONIZE,
+            System::Threading::{OpenProcess, WaitForSingleObject},
+        };
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid as u32);
+            if handle.is_null() {
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            exited
+        }
+    }
+}
+
 // Reserve only the desktop protocol verbs. Other @ prefixes are shell syntax
 // (cmd's @echo, PowerShell arrays/hashtables), including in client-managed runs.
 pub fn parse_command(command: &str) -> Option<(&str, Cow<'_, str>)> {
@@ -479,6 +508,7 @@ impl ClientHandler for NoClientHandler {
 /// a supervised Portal can survive Desktop restarts without retaining a token.
 pub struct DesktopClientHandler {
     pub(crate) access_subject: Option<String>,
+    pub(crate) policy_key: Option<ring::hmac::Key>,
     pub file: PathBuf,
     pub endpoint: String,
     pub(crate) permissions: Option<crate::permissions::Store>,
@@ -568,11 +598,29 @@ impl DesktopClientHandler {
         source: Option<&'a crate::permissions::chat::Binding>,
     ) -> Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
-            let bytes = tokio::fs::read(&self.file)
-                .await
-                .context("Desktop client unavailable")?;
-            anyhow::ensure!(bytes.len() < 4096, "Invalid Desktop client registration");
-            let registration: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let registration: Option<Value> = match tokio::fs::read(&self.file).await {
+                Ok(bytes) => {
+                    anyhow::ensure!(bytes.len() < 4096, "Invalid Desktop client registration");
+                    Some(serde_json::from_slice(&bytes)?)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("Desktop client unavailable"),
+            };
+            // Decide before contacting Desktop. Never retry a live denial or a failed request.
+            if verb == "resource-access" && registration.as_ref().is_none_or(|r| {
+                r["resourceAccess"] == 1 && r["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p))
+                    && r["token"].as_str().is_some_and(|s| !s.is_empty()) && desktop_exited(r)
+            }) {
+                let key = self.policy_key.clone().context("Desktop client unavailable")?;
+                let subject = self.access_subject.clone().context("Missing access subject")?;
+                let file = self.file.clone();
+                let endpoint = self.endpoint.clone();
+                let request = serde_json::from_str(args)?;
+                return tokio::task::spawn_blocking(move || {
+                    super::resource_access::background_access(&file, registration.as_ref(), &endpoint, &subject, &key, &request)
+                }).await?;
+            }
+            let registration = registration.context("Desktop client unavailable")?;
             let port = registration["port"]
                 .as_u64()
                 .filter(|p| *p > 0 && *p <= 65535)
@@ -948,6 +996,7 @@ mod tests {
             std::env::temp_dir().join(format!("portal-computer-{}.json", uuid::Uuid::new_v4()));
         let handler = DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             file: file.clone(),
             endpoint: "test".into(),
             permissions: None,
@@ -1289,6 +1338,7 @@ mod tests {
         .unwrap();
         let handler = Arc::new(DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
             permissions: None,
@@ -1357,6 +1407,7 @@ mod tests {
         .unwrap();
         let handler = DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),
             permissions: None,
@@ -1409,6 +1460,7 @@ mod tests {
         .unwrap();
         let handler = DesktopClientHandler {
             access_subject: None,
+            policy_key: None,
             permissions: None,
             file: file.clone(),
             endpoint: "https://fixture.test/a".into(),

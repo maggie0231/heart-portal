@@ -1,5 +1,5 @@
 //! In-process diagnostics. Capture binary/configuration identity at startup;
-//! queries only read the snapshot and shared in-memory connection/kit state.
+//! Authorization reflects the read-only policy snapshot supplied by the caller.
 use super::ToolHost;
 use crate::{config::PortalConfig, kits::loader, paths::ConfigLocation, protocol::PORTAL_VERSION};
 use anyhow::Result;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const KIT_REFRESH_INTERVAL_SECS: u64 = 5;
+const STATUS_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -132,6 +133,18 @@ impl ToolHost {
             .store(state as u8, Ordering::Relaxed);
     }
 
+    pub(super) fn unverified_status(&self) -> Result<Value> {
+        // Do not read workspace, account or tool inventory without a verified owner.
+        let status = json!({
+            "schema_version": STATUS_SCHEMA_VERSION,
+            "portal": { "version": PORTAL_VERSION },
+            "connection": { "state": ConnectionState::label(self.runtime.connection.load(Ordering::Relaxed)) },
+            "authorization": { "verified": false, "command_backend": "disabled" },
+            "tools": { "exec": false, "file": false },
+        });
+        Ok(json!({"content": [{"type": "text", "text": serde_json::to_string(&status)?}], "isError": false}))
+    }
+
     pub(super) async fn handle_status(&self, config: &PortalConfig) -> Result<Value> {
         let runtime = &self.runtime;
         let details = config.security.expose_host_details;
@@ -162,9 +175,10 @@ impl ToolHost {
             .into_iter()
             .filter(|tool| !tool.name.replace('-', "_").starts_with("portal_"))
             .count();
-        let managed = self.client_handler.is_desktop() && self.client_handler.permissions().is_some();
+        let scoped = self.client_handler.access_subject().is_some();
+        let managed = scoped || (self.client_handler.is_desktop() && self.client_handler.permissions().is_some());
         let status = json!({
-            "schema_version": 1,
+            "schema_version": STATUS_SCHEMA_VERSION,
             "portal": {
                 "name": runtime.name,
                 "version": PORTAL_VERSION,
@@ -255,13 +269,15 @@ impl ToolHost {
                     _ => "unavailable",
                 } },
                 "file_access": match config.security.permission_mode {
+                    crate::config::PermissionMode::FullAccess if scoped => "host-file-access-except-blocked-resources",
+                    crate::config::PermissionMode::Supervised if scoped => "workspace-read-write; resource-and-task-grants",
                     crate::config::PermissionMode::FullAccess => "host-file-access",
                     crate::config::PermissionMode::ReadOnly => "legacy-workspace-read-only",
                     _ if managed => "resource-rules-and-task-grants; confirm-replacement",
                     _ => "ordinary-reads; every-write-and-copy-requires-approval",
                 },
                 "approval_reviewer": "user",
-                "custom_mcp_startup": if self.config.security.permission_mode == crate::config::PermissionMode::FullAccess { "automatic" } else { "explicit-tools-reload-approval-required" },
+                "custom_mcp_startup": if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "automatic" } else { "explicit-tools-reload-approval-required" },
                 "subagent_tools": if managed { "same-as-desktop-for-built-in-tasks" } else { "portal-broker-in-restricted-mode" },
                 "approval_scope": if config.security.permission_mode == crate::config::PermissionMode::FullAccess { "business-actions-still-require-confirmation" } else if managed { "resource-and-task" } else { "single-call" },
             },
