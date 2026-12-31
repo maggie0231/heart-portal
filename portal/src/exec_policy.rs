@@ -240,10 +240,15 @@ fn local_filesystem(path: &std::path::Path) -> bool {
     // Linux has no MNT_LOCAL. Unknown filesystems (including FUSE) stay out.
     #[cfg(target_os = "linux")]
     {
-        #[cfg(target_env = "gnu")]
-        if info.f_type == libc::XFS_SUPER_MAGIC { return true; }
-        matches!(info.f_type, libc::EXT4_SUPER_MAGIC | libc::BTRFS_SUPER_MAGIC |
-            libc::TMPFS_MAGIC | libc::F2FS_SUPER_MAGIC | libc::OVERLAYFS_SUPER_MAGIC)
+        // musl exposes f_type as unsigned even when libc's filesystem magic
+        // constants are signed. Compare using the target's constant type.
+        let local = [
+            #[cfg(target_env = "gnu")]
+            libc::XFS_SUPER_MAGIC,
+            libc::EXT4_SUPER_MAGIC, libc::BTRFS_SUPER_MAGIC, libc::TMPFS_MAGIC,
+            libc::F2FS_SUPER_MAGIC, libc::OVERLAYFS_SUPER_MAGIC,
+        ];
+        local.contains(&(info.f_type as _))
     }
 }
 
