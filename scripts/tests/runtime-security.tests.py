@@ -97,7 +97,7 @@ class ShellEnvironmentTests(fixture.KitLifecycleTests):
             'PORTAL_MCP_TOKEN': uuid.uuid4().hex, 'HEART_PORTAL_TEST_MARKER': 'fixture',
             'SSH_AUTH_SOCK': 'fixture', 'NODE_OPTIONS': '--trace-warnings', 'PYTHONPATH': 'fixture',
             'GIT_SSH_COMMAND': 'fixture', 'NPM_TOKEN': 'fixture', 'XAUTHORITY': 'fixture',
-            'PIP_TRUSTED_HOST': 'fixture.invalid', 'PIP_FIND_LINKS': 'https://fixture@repo.invalid/',
+            'PIP_TRUSTED_HOST': 'fixture.invalid',
             'HTTP_PROXY': 'http://user:fixture@proxy.invalid:8080', 'ALL_PROXY': 'https://proxy.invalid/private',
             'HTTPS_PROXY': 'http://proxy.invalid:8080',
             'NO_PROXY': 'localhost 127.0.0.1,bad:fixture@proxy.invalid,.example.org,<local>',
@@ -113,13 +113,21 @@ class ShellEnvironmentTests(fixture.KitLifecycleTests):
             'MAVEN_HOME': str(sdk / 'maven'), 'NVM_DIR': str(sdk / 'node'),
             'PYENV_ROOT': str(sdk / 'python'), 'VCPKG_ROOT': str(sdk / 'vcpkg'),
             'GOPRIVATE': '*.example.invalid,internal.invalid/team',
-            'PIP_NO_INDEX': '1', 'PIP_INDEX_URL': 'https://pypi.invalid/simple/',
+            'PIP_CONFIG_FILE': os.devnull, 'PIP_NO_INDEX': '1', 'PIP_INDEX_URL': 'https://pypi.invalid/simple/',
             'PIP_EXTRA_INDEX_URL': 'https://one.invalid/simple https://two.invalid/simple',
             'NPM_CONFIG_REGISTRY': 'https://npm.invalid/repository/group/',
             'PNPM_CONFIG_REGISTRY': 'https://pnpm.invalid:8443/',
         }
         if os.name == 'nt':
             self.build_env.update(VCToolsVersion='fixture', ALLUSERSPROFILE=str(sdk / 'shared'))
+        wheels = tempfile.TemporaryDirectory(prefix='portal-wheels-')
+        self.addCleanup(wheels.cleanup)
+        directory = Path(wheels.name).resolve()
+        # pip splits PIP_FIND_LINKS on whitespace, even within a path.
+        if len(str(directory).split()) == 1:
+            second = directory / '离线包'
+            second.mkdir()
+            self.build_env['PIP_FIND_LINKS'] = f'{directory} {second}'
         self.runtime_env.update(self.build_env)
         super().setUp()
 
@@ -127,7 +135,7 @@ class ShellEnvironmentTests(fixture.KitLifecycleTests):
         # Report names only, even if a developer's environment contains real credentials.
         blocked = [self.unknown, 'Fireworks_Api_Key', 'FIREWORKS_API_KEY', 'PORTAL_MCP_TOKEN',
                    'HEART_PORTAL_TEST_MARKER', 'HEART_PORTAL_SUPERVISED', 'SSH_AUTH_SOCK',
-                   'GIT_SSH_COMMAND', 'NPM_TOKEN', 'XAUTHORITY', 'PIP_TRUSTED_HOST', 'PIP_FIND_LINKS',
+                   'GIT_SSH_COMMAND', 'NPM_TOKEN', 'XAUTHORITY', 'PIP_TRUSTED_HOST',
                    'NODE_OPTIONS', 'PYTHONPATH', 'HTTP_PROXY', 'ALL_PROXY']
         expected = {name: self.runtime_env[name] for name in
                     ('JAVA_HOME', 'SSL_CERT_FILE', 'PYTHONNOUSERSITE', 'USER', 'TZ', 'HTTPS_PROXY')}
@@ -175,8 +183,11 @@ class PrivateRegistryTests(fixture.KitLifecycleTests):
             'PNPM_CONFIG_REGISTRY': 'https://pnpm.invalid/path?token=fixture',
             'PIP_INDEX_URL': 'https://fixture@pip.invalid/simple',
             'PIP_EXTRA_INDEX_URL': 'https://one.invalid/ https://two.invalid/#fixture',
+            'PIP_CONFIG_FILE': str(Path(__file__).resolve()),
+            'PIP_FIND_LINKS': f'{Path(tempfile.gettempdir()).resolve()} https://fixture@repo.invalid/',
         }
-        super().setUp()
+        with patch.dict(os.environ, PIP_NO_INDEX='yes'):
+            super().setUp()
 
     def test_private_registry_credentials_are_not_forwarded(self):
         names = list(self.runtime_env)

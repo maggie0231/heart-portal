@@ -218,6 +218,89 @@ fn proxy_bypass_list(value: &str) -> Option<String> {
     (!entries.is_empty()).then(|| entries.join(","))
 }
 
+// pip compares PIP_CONFIG_FILE literally with Python's os.devnull. No other
+// filename is a switch: it would let pip load credentials and trust settings.
+#[cfg(windows)]
+const PIP_DISABLE_CONFIG: &str = "nul";
+#[cfg(not(windows))]
+const PIP_DISABLE_CONFIG: &str = "/dev/null";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_filesystem(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name is NUL-terminated and statfs fills info on success.
+    let info = unsafe {
+        if libc::statfs(name.as_ptr(), info.as_mut_ptr()) != 0 { return false; }
+        info.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    { info.f_flags & libc::MNT_LOCAL as u32 != 0 }
+    // Linux has no MNT_LOCAL. Unknown filesystems (including FUSE) stay out.
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(target_env = "gnu")]
+        if info.f_type == libc::XFS_SUPER_MAGIC { return true; }
+        matches!(info.f_type, libc::EXT4_SUPER_MAGIC | libc::BTRFS_SUPER_MAGIC |
+            libc::TMPFS_MAGIC | libc::F2FS_SUPER_MAGIC | libc::OVERLAYFS_SUPER_MAGIC)
+    }
+}
+
+fn local_wheel_directory(value: &str) -> bool {
+    use std::path::{Component, Path};
+    let path = Path::new(value);
+    if !path.is_absolute() || path.file_name().is_none() || value.starts_with("//") {
+        return false;
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            #[cfg(windows)]
+            Component::Prefix(prefix) if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {}
+            Component::Normal(name) if name.to_str().is_some_and(|part| {
+                !part.ends_with('.') && part.chars().all(|c| c.is_alphanumeric() || ".-_+~".contains(c))
+            }) => {}
+            _ => return false,
+        }
+    }
+    // Strip trailing separators before lstat so even a final "link/" is checked
+    // as a link. Inspect the drive and each parent before touching its children.
+    let normalized: std::path::PathBuf = path.components().collect();
+    let ancestors: Vec<_> = normalized.ancestors().collect();
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_FIXED};
+        let root: Vec<_> = ancestors.last().unwrap().as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the absolute drive root is a NUL-terminated wide string.
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED { return false; }
+    }
+    ancestors.into_iter().rev().all(|dir| {
+        let Ok(meta) = dir.symlink_metadata() else { return false };
+        if !meta.is_dir() { return false; }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { local_filesystem(dir) }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        { false }
+    })
+}
+
+fn offline_wheel_directories(no_index: &str, links: &str) -> bool {
+    // Match pip's strtobool and whitespace-separated append options. Preserve
+    // the original list or drop it entirely, never change source precedence.
+    matches!(no_index.to_ascii_lowercase().as_str(), "1" | "y" | "yes" | "t" | "true" | "on")
+        && !links.trim().is_empty()
+        && !links.contains(['\r', '\n'])
+        && links.split([' ', '\t']).filter(|part| !part.is_empty()).all(local_wheel_directory)
+}
+
 fn shell_environment(cmd: &mut Command, config: &PortalConfig) {
     cmd.env_clear();
     let names = SHELL_ENV.iter().chain(PLATFORM_ENV);
@@ -226,6 +309,14 @@ fn shell_environment(cmd: &mut Command, config: &PortalConfig) {
     for &name in names {
         if let Some(value) = std::env::var_os(name) {
             cmd.env(name, value);
+        }
+    }
+    if std::env::var("PIP_CONFIG_FILE").as_deref() == Ok(PIP_DISABLE_CONFIG) {
+        cmd.env("PIP_CONFIG_FILE", PIP_DISABLE_CONFIG);
+    }
+    if let (Ok(no_index), Ok(links)) = (std::env::var("PIP_NO_INDEX"), std::env::var("PIP_FIND_LINKS")) {
+        if offline_wheel_directories(&no_index, &links) {
+            cmd.env("PIP_FIND_LINKS", links);
         }
     }
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
@@ -515,6 +606,51 @@ mod tests {
             assert!(!registry_endpoint(value), "{value}");
         }
         assert!(!proxy_endpoint("https://host/repo/"));
+    }
+
+    #[test]
+    fn wheel_sources_require_explicit_offline_mode_and_a_complete_local_list() {
+        let temp = crate::config::workspace_path_from_canonical(std::env::temp_dir().canonicalize().unwrap());
+        let directory = temp.join(format!("pip-{}", uuid::Uuid::new_v4()));
+        let sub = directory.join("离线包");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = directory.join("config.ini");
+        std::fs::write(&file, "").unwrap();
+        let local = directory.to_str().unwrap();
+        for mode in ["", "0", "no", "false", "off", "invalid"] {
+            assert!(!offline_wheel_directories(mode, local));
+        }
+        for value in ["", "  ", ".", "../packages", "https://mirror.invalid", "file:///packages",
+                      "https://user:token@mirror.invalid", "//server/share", r"\\server\share",
+                      r"\\?\UNC\server\share", "dir?token=value", "dir#fragment", "dir%40host"] {
+            assert!(!offline_wheel_directories("1", value));
+        }
+        for tail in ["https://mirror.invalid", "https://user:token@mirror.invalid", file.to_str().unwrap()] {
+            assert!(!offline_wheel_directories("yes", &format!("{local} {tail}")));
+        }
+        for entry in ["missing", "离线包/.."] {
+            assert!(!offline_wheel_directories("on", directory.join(entry).to_str().unwrap()));
+        }
+        for entry in ["dir@host", "dir#fragment", "dir%40host", "dir with spaces"] {
+            let path = directory.join(entry);
+            std::fs::create_dir(&path).unwrap();
+            assert!(!offline_wheel_directories("on", path.to_str().unwrap()));
+        }
+        #[cfg(unix)]
+        {
+            let link = directory.join("linked");
+            std::os::unix::fs::symlink(&directory, &link).unwrap();
+            for suffix in ["", "/", "/离线包"] {
+                assert!(!offline_wheel_directories("true", &format!("{}{suffix}", link.display())));
+            }
+        }
+        // pip cannot represent a path containing whitespace in this variable.
+        if !local.contains(char::is_whitespace) {
+            for mode in ["1", "YES", "On", "true", "T", "y"] {
+                assert!(offline_wheel_directories(mode, &format!("{local}\t{}/", sub.display())));
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
