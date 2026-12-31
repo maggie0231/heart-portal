@@ -91,6 +91,8 @@ class KitLifecycleTests(unittest.TestCase):
                 time.sleep(0.1)
         self.connection.settimeout(15)
         self.reader = self.connection.makefile('rb')
+        if env.get('PORTAL_MCP_TOKEN'):
+            self.assertTrue(self.rpc('auth', {'token': env['PORTAL_MCP_TOKEN']})['authenticated'])
         self.rpc('initialize', {})
 
     def stop(self):

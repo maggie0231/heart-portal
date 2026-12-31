@@ -176,21 +176,12 @@ fn environment(command: &Command, launch: Launch) -> Result<Vec<u16>> {
     for (name, value) in command.get_envs() {
         let Some(value) = value else { continue };
         // Windows keeps per-drive working directories in hidden entries such
-        // as "=X:=...". Only pass through unchanged entries from the parent
-        // on launches that inherit its environment. Kit and sandbox inputs
-        // must never be able to supply a hidden key.
+        // as "=X:=...". Only the installer inherits these from the parent.
         let key = name.as_encoded_bytes();
         if key.contains(&b'=') {
             anyhow::ensure!(
                 key.starts_with(b"=")
-                    && matches!(
-                        launch,
-                        Launch::Installer
-                            | Launch::Tool {
-                                host_shell: Some(_),
-                                ..
-                            }
-                    )
+                    && matches!(launch, Launch::Installer)
                     && std::env::vars_os().any(|(k, v)| k == name && v == value),
                 "Invalid environment key"
             );
@@ -286,7 +277,7 @@ fn command_line(command: &Command, launch: Launch) -> Result<(PathBuf, Vec<u16>)
     for arg in command.get_args() {
         line.push(b' ' as u16);
         if raw {
-            // configure_shell_command already supplied the raw /S /C quoting.
+            // host_shell_command already supplied the raw /S /C quoting.
             line.extend(arg.encode_wide());
         } else {
             append_argument(&mut line, arg, batch)?;
@@ -400,20 +391,22 @@ mod tests {
         let expected = entry.encode_wide().chain([0, 0]).collect::<Vec<_>>();
         assert_eq!(environment(&command, Launch::Installer).unwrap(), expected);
         assert!(environment(&command, Launch::Kit).is_err());
+        assert!(environment(&command, Launch::Tool {
+            background: true,
+            host_shell: Some(ExecShell::Default),
+        }).is_err());
         command.env(&key, "changed");
         assert!(environment(&command, Launch::Installer).is_err());
         command.env_clear().env("a=b", "invalid");
         assert!(environment(&command, Launch::Installer).is_err());
 
         for background in [false, true] {
-            let mut cmd = tokio::process::Command::new(std::env::var_os("COMSPEC").unwrap());
-            crate::exec_policy::configure_shell_command(
-                &mut cmd,
+            let mut cmd = crate::exec_policy::host_shell_command(
                 &format!("if defined {MARKER} exit /b 1"),
                 &crate::config::PortalConfig::default(),
                 ".",
                 ExecShell::Default,
-            );
+            ).unwrap();
             let (mut child, _owner) = KitJob::spawn(
                 &mut cmd,
                 Launch::Tool {

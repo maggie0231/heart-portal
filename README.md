@@ -369,8 +369,7 @@ results and continues under the same task ID. It never resends the user
 prompt. Commands and third-party tools do not participate in automatic
 recovery. These checks do not provide process isolation.
 
-- **File tool boundary**: File tools only access files within the configured workspace root. This does not sandbox `portal_exec` or community kit processes; both run as the host OS user.
-- **Exec allowlist**: Only explicitly allowed commands can be executed
+- [File and command permissions](SECURITY.md#exec-sandbox) depend on the effective mode. In full access, foreground and background `portal_exec` commands use a limited environment and retain host file and network access. An optional command allowlist checks command names.
 - **WSS encrypted**: All relay traffic is TLS-encrypted
 - **No inbound ports**: Portal connects outbound only — no port forwarding or firewall changes needed
 - **Being identity verified**: Relay authenticates both Portal and Heart-core via shared secret

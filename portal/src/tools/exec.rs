@@ -350,7 +350,7 @@ pub async fn execute(
 
     if background {
         let info = process_manager
-            .spawn_with_shell(config, command, &workdir, &[], shell, output_encoding, scene, commands, host)
+            .spawn_with_shell(config, command, &workdir, shell, output_encoding, scene, commands, host)
             .await?;
         return Ok(serde_json::json!({
             "content": [{

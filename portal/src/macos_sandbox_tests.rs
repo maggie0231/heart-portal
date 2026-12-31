@@ -60,7 +60,7 @@ async fn relative_workdirs_resolve_from_workspace_for_foreground_and_background(
     success(&out);
     assert_eq!(fs::read_to_string(f.root.join("nested/result")).unwrap(), "relative\n");
     let manager = ProcessManager::new(HeartCallback::new());
-    let session = manager.spawn(&f.config, "echo background > background.txt", "nested", &[]).await.unwrap();
+    let session = manager.spawn(&f.config, "echo background > background.txt", "nested").await.unwrap();
     let result = manager.poll(&session.session_id, 0, 2000).await.unwrap();
     assert!(!String::from_utf8_lossy(&result.output).contains("error"));
     assert_eq!(fs::read_to_string(f.root.join("nested/background.txt")).unwrap(), "background\n");
@@ -161,7 +161,7 @@ async fn background_commands_inherit_policy_and_cancellation_stops_descendants()
     let f = Fixture::new();
     fs::write(f.base.join("secret"), "outside secret").unwrap();
     let manager = ProcessManager::new(HeartCallback::new());
-    let blocked = manager.spawn(&f.config, "/bin/sh -c 'cat ../secret'", f.root.to_str().unwrap(), &[]).await.unwrap();
+    let blocked = manager.spawn(&f.config, "/bin/sh -c 'cat ../secret'", f.root.to_str().unwrap()).await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let result = manager.poll(&blocked.session_id, 0, 100).await.unwrap();
@@ -170,7 +170,7 @@ async fn background_commands_inherit_policy_and_cancellation_stops_descendants()
         }
     }).await.unwrap();
     assert!(!String::from_utf8_lossy(&result.output).contains("outside secret"));
-    let running = manager.spawn(&f.config, "(sleep 2; echo leaked > escaped) & echo ready; wait", f.root.to_str().unwrap(), &[]).await.unwrap();
+    let running = manager.spawn(&f.config, "(sleep 2; echo leaked > escaped) & echo ready; wait", f.root.to_str().unwrap()).await.unwrap();
     let output = manager.poll(&running.session_id, 0, 2000).await.unwrap();
     assert!(String::from_utf8_lossy(&output.output).contains("ready"));
     manager.kill(&running.session_id).await.unwrap();

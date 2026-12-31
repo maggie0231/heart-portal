@@ -162,9 +162,10 @@ async fn quoted_executable_arguments_and_cmd_operators_work_in_both_modes() {
 }
 
 #[tokio::test]
-#[cfg_attr(not(windows), ignore = "requires native Windows")]
+#[cfg(windows)]
 async fn installed_git_tools_are_available_to_exec_children() {
-    let git_tools = std::env::split_paths(&windows_exec_path())
+    let system = windows_system_dir().unwrap();
+    let git_tools = std::env::split_paths(&windows_exec_path(&system, system.parent().unwrap()))
         .find(|path| path.join("ls.exe").is_file() && path.join("bash.exe").is_file());
     if git_tools.is_none() {
         // Git is optional on end-user machines; CI installs it explicitly.

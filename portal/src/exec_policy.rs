@@ -27,14 +27,6 @@ impl ExecShell {
             ),
         }
     }
-
-    pub(crate) fn program(self) -> &'static str {
-        match self {
-            Self::Default => shell_program(),
-            #[cfg(windows)]
-            Self::PowerShell => "powershell.exe",
-        }
-    }
 }
 
 #[cfg(any(windows, test))]
@@ -95,31 +87,6 @@ pub(crate) fn powershell_encoded_command(command: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-#[cfg(unix)]
-pub(crate) fn shell_program() -> &'static str {
-    "sh"
-}
-
-#[cfg(windows)]
-pub(crate) fn shell_program() -> &'static str {
-    "cmd"
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn shell_program() -> &'static str {
-    "sh"
-}
-
-#[cfg(unix)]
-fn shell_arg_flag() -> &'static str {
-    "-c"
-}
-
-#[cfg(not(any(unix, windows)))]
-fn shell_arg_flag() -> &'static str {
-    "-c"
-}
-
 /// Shell metacharacters that can chain or subshell commands (beyond a single argv[0]).
 fn has_subshell_or_backtick(command: &str) -> bool {
     command.contains('`') || command.contains("$(")
@@ -173,110 +140,157 @@ pub(crate) fn validate_exec_allowlist(command: &str, allowlist: &[String]) -> Re
     Ok(())
 }
 
-/// Configure shell execution the same way for sync exec and background spawn (HOME, PATH, etc.).
-pub(crate) fn configure_shell_command(
-    cmd: &mut Command,
+// Exact names only. Shells share Portal's OS account, but never need its
+// service credentials, interpreter hooks or supervisor/desktop control channels.
+const SHELL_ENV: &[&str] = &[
+    "LOGNAME", "SHELL", "TMPDIR", "TEMP", "TMP", "TZ",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_COLLATE",
+    "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "TERM", "COLORTERM", "NO_COLOR",
+    "PYTHONNOUSERSITE",
+    // Trust stores and toolchain locations. Keep launch options and credentials out.
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "PIP_CERT",
+    "JAVA_HOME", "JDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME",
+    "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "DOTNET_ROOT", "CUDA_PATH",
+    "PNPM_HOME", "SDKROOT", "DEVELOPER_DIR", "CMAKE_PREFIX_PATH", "PKG_CONFIG_PATH",
+];
+
+#[cfg(windows)]
+const PLATFORM_ENV: &[&str] = &[
+    "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "USERNAME", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "PUBLIC",
+    "INCLUDE", "LIB", "LIBPATH", "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
+    "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion",
+];
+
+#[cfg(not(windows))]
+const PLATFORM_ENV: &[&str] = &[
+    "__CF_USER_TEXT_ENCODING", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+];
+
+fn proxy_endpoint(value: &str) -> bool {
+    // Check the raw authority as well: URL normalization can hide userinfo,
+    // backslashes or dot segments. Forward the original spelling for CLI tools.
+    let (scheme, address) = value.split_once("://").unwrap_or(("http", value));
+    let authority = address.strip_suffix('/').unwrap_or(address);
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" | "socks5h")
+        && !authority.is_empty()
+        && !authority.ends_with(':')
+        && authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+        && url::Url::parse(&format!("http://{authority}")).is_ok_and(|url| url.has_host())
+}
+
+fn proxy_bypass_list(value: &str) -> bool {
+    value.split(',').map(str::trim).all(|entry| {
+        if let Some((ip, mask)) = entry.split_once('/') {
+            return ip.parse::<std::net::IpAddr>().is_ok() && mask.parse::<u8>().is_ok();
+        }
+        entry.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]*".contains(&b))
+    })
+}
+
+fn shell_environment(cmd: &mut Command, config: &PortalConfig) {
+    cmd.env_clear();
+    let names = SHELL_ENV.iter().chain(PLATFORM_ENV);
+    #[cfg(windows)]
+    let names = names.chain(crate::windows_sandbox::SYSTEM_ENV);
+    for &name in names {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        if let Ok(value) = std::env::var(name) {
+            if proxy_endpoint(&value) {
+                cmd.env(name, value);
+            }
+        }
+    }
+    for name in ["NO_PROXY", "no_proxy"] {
+        if let Ok(value) = std::env::var(name) {
+            if proxy_bypass_list(&value) {
+                cmd.env(name, value);
+            }
+        }
+    }
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| crate::paths::home_dir().ok().map(|path| path.into_os_string()))
+        .unwrap_or_else(|| config.security.workspace_root.clone().into_os_string());
+    let user = std::env::var_os("USER").unwrap_or_else(|| {
+        if config.name.is_empty() { "being".into() } else { config.name.as_str().into() }
+    });
+    cmd.env("HOME", home).env("USER", user);
+}
+
+#[cfg(windows)]
+const POWERSHELL_DIR: &str = r"WindowsPowerShell\v1.0";
+
+#[cfg(windows)]
+fn windows_system_dir() -> Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{Foundation::MAX_PATH, System::SystemInformation::GetSystemDirectoryW};
+
+    let mut buffer = [0u16; MAX_PATH as usize + 1];
+    // SAFETY: the supplied length is the capacity of this writable UTF-16 buffer.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    anyhow::ensure!(len > 0 && len < buffer.len(), "Windows system directory unavailable");
+    Ok(std::ffi::OsString::from_wide(&buffer[..len]).into())
+}
+
+/// Resolve the outer interpreter independently of the project's tool search path.
+pub(crate) fn host_shell_command(
     command: &str,
     config: &PortalConfig,
     workdir: &str,
     shell: ExecShell,
-) {
-    // cmd /S strips exactly one outer pair of quotes. Supply that pair ourselves
-    // so a leading quoted executable and its quoted arguments survive intact.
-    // Keep raw_arg: C-runtime escaping would break cmd's quotes and operators.
+) -> Result<Command> {
+    #[cfg(windows)]
+    let system = windows_system_dir()?;
+    #[cfg(windows)]
+    let mut cmd = Command::new(match shell {
+        ExecShell::Default => system.join("cmd.exe"),
+        ExecShell::PowerShell => system.join(POWERSHELL_DIR).join("powershell.exe"),
+    });
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("/bin/sh");
+
+    shell_environment(&mut cmd, config);
+    cmd.current_dir(workdir);
     #[cfg(windows)]
     {
-        // The native job launcher forwards only explicitly selected variables.
-        // Capture the full-access environment before the removals below.
-        cmd.envs(std::env::vars_os());
+        let root = system.parent().ok_or_else(|| anyhow::anyhow!("Windows root unavailable"))?;
+        cmd.env("SystemRoot", root)
+            .env("WINDIR", root)
+            .env("COMSPEC", system.join("cmd.exe"))
+            .env("PATH", windows_exec_path(&system, root))
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("DOTNET_CLI_FORCE_UTF8_ENCODING", "1");
         match shell {
             ExecShell::Default => {
+                // cmd /S strips one outer pair. Keep raw_arg so quoted executable
+                // paths, arguments and cmd operators survive intact.
                 cmd.raw_arg("/D /S /C").raw_arg(format!("\"{}\"", command));
             }
             ExecShell::PowerShell => {
-                cmd.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-EncodedCommand",
-                ])
-                .arg(powershell_encoded_command(command));
+                cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"])
+                    .arg(powershell_encoded_command(command));
             }
         }
-        cmd.current_dir(workdir);
     }
     #[cfg(not(windows))]
     {
         let _ = shell;
-        cmd.arg(shell_arg_flag()).arg(command).current_dir(workdir);
-    }
-
-    // These describe the supervised Portal, not arbitrary commands it launches.
-    cmd.env_remove("HEART_PORTAL_SUPERVISED")
-        .env_remove("PORTAL_CONNECT_LINK");
-    // Do not export Desktop's control channel or supervisor handshakes to builds.
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().to_ascii_uppercase().starts_with("HEART_PORTAL_") {
-            cmd.env_remove(name);
+        let mut path = std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        if let Some(inherited) = std::env::var_os("PATH").filter(|value| !value.is_empty()) {
+            path.push(":");
+            path.push(inherited);
         }
+        cmd.env("PATH", path).arg("-c").arg(command);
     }
-
-    if std::env::var_os("HOME").is_none() {
-        let home = std::env::var("HOME").ok().unwrap_or_else(|| {
-            #[cfg(unix)]
-            {
-                let uid = unsafe { libc::getuid() };
-                let pw = unsafe { libc::getpwuid(uid) };
-                if !pw.is_null() {
-                    let dir = unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) };
-                    if let Ok(s) = dir.to_str() {
-                        return s.to_string();
-                    }
-                }
-            }
-            #[cfg(windows)]
-            {
-                if let Ok(profile) = std::env::var("USERPROFILE") {
-                    return profile;
-                }
-            }
-            config
-                .security
-                .workspace_root
-                .to_string_lossy()
-                .into_owned()
-        });
-        cmd.env("HOME", home);
-    }
-    if std::env::var_os("USER").is_none() {
-        let user = if config.name.is_empty() {
-            "being"
-        } else {
-            config.name.as_str()
-        };
-        cmd.env("USER", user);
-    }
-    #[cfg(windows)]
-    cmd.env("PATH", windows_exec_path());
-    #[cfg(not(windows))]
-    {
-        let path = std::env::var("PATH").unwrap_or_default();
-        cmd.env(
-            "PATH",
-            format!("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:{}", path),
-        );
-    }
-    if let Ok(tz) = std::env::var("TZ") {
-        cmd.env("TZ", tz);
-    }
-    // Windows: ensure UTF-8 output from Python and other tools
-    #[cfg(windows)]
-    {
-        cmd.env("PYTHONIOENCODING", "utf-8");
-        cmd.env("PYTHONUTF8", "1");
-        // This controls .NET CLI console encoding without forcing its UI language.
-        cmd.env("DOTNET_CLI_FORCE_UTF8_ENCODING", "1");
-    }
+    Ok(cmd)
 }
 
 /// Only accept actual Git layouts. Never search the workdir for Unix tools.
@@ -300,8 +314,8 @@ fn git_usr_bin(roots: impl IntoIterator<Item = std::path::PathBuf>) -> Option<st
     })
 }
 
-#[cfg(any(windows, test))]
-fn windows_exec_path() -> std::ffi::OsString {
+#[cfg(windows)]
+fn windows_exec_path(system: &std::path::Path, root: &std::path::Path) -> std::ffi::OsString {
     use std::path::PathBuf;
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let entries: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
@@ -320,13 +334,7 @@ fn windows_exec_path() -> std::ffi::OsString {
     if let Some(value) = std::env::var_os("LOCALAPPDATA") {
         roots.push(PathBuf::from(value).join("Programs/Git"));
     }
-    let system =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
-    let mut paths = vec![
-        system.join("System32"),
-        system.clone(),
-        system.join("System32/WindowsPowerShell/v1.0"),
-    ];
+    let mut paths = vec![system.to_owned(), root.to_owned(), system.join(POWERSHELL_DIR)];
     paths.extend(entries);
     if let Some(tools) = git_usr_bin(roots) {
         // Append as a fallback: do not shadow Windows tools or user-selected apps.
@@ -435,20 +443,32 @@ mod tests {
     }
 
     #[test]
-    fn shell_program_matches_target() {
-        #[cfg(unix)]
-        {
-            assert_eq!(shell_program(), "sh");
-            assert_eq!(shell_arg_flag(), "-c");
+    fn proxy_endpoints_do_not_carry_credentials_or_extra_url_components() {
+        for value in ["proxy.example:3128", "http://proxy.example/", "HTTPS://[::1]:444", "socks5h://localhost:1080"] {
+            assert!(proxy_endpoint(value), "{value}");
         }
-        #[cfg(windows)]
-        {
-            assert_eq!(shell_program(), "cmd");
+        for value in [
+            "http://user:secret@proxy.example", "user@host:8888", "https://@proxy.example",
+            "http://user%40host:8888", "https://proxy.example/token/..", "host:8888?key=test",
+            "http://host#fragment", "https://host\\token", "file:///test", "http://", "bad port:123",
+            "http://proxy.example:99999", "http://proxy.example:", "http://host\n",
+        ] {
+            assert!(!proxy_endpoint(value), "{value}");
         }
-        #[cfg(not(any(unix, windows)))]
-        {
-            assert_eq!(shell_program(), "sh");
-            assert_eq!(shell_arg_flag(), "-c");
+        assert!(proxy_bypass_list("localhost,.example.org, *.local,127.0.0.0/8,[::1]:9000,::1/128,*"));
+        for value in ["example.org,user:secret@proxy.example", "https://proxy.example/path", "host?secret"] {
+            assert!(!proxy_bypass_list(value));
+        }
+    }
+
+    #[test]
+    fn host_interpreters_are_absolute_even_with_project_tools_on_path() {
+        let config = PortalConfig::default();
+        for shell in [ExecShell::Default, #[cfg(windows)] ExecShell::PowerShell] {
+            let command = host_shell_command("echo ok", &config, ".", shell).unwrap();
+            let program = std::path::Path::new(command.as_std().get_program());
+            assert!(program.is_absolute());
+            assert!(program.is_file());
         }
     }
 

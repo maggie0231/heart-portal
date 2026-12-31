@@ -1,5 +1,5 @@
 //! All shell entry points use this constructor. Failure never retries on the host.
-use crate::{config::{PermissionMode, PortalConfig}, exec_policy::{configure_shell_command, ExecShell}};
+use crate::{config::{PermissionMode, PortalConfig}, exec_policy::{host_shell_command, ExecShell}};
 use anyhow::Result;
 use tokio::process::Command;
 
@@ -10,14 +10,13 @@ pub fn shell_command(config: &PortalConfig, source: &str, workdir: &str, shell: 
     let directory = if path.is_absolute() { path.to_owned() } else { config.security.workspace_root.join(path) };
     let workdir = directory.to_str().ok_or_else(|| anyhow::anyhow!("Working directory must be UTF-8"))?;
     if config.security.permission_mode == PermissionMode::FullAccess {
-        let mut command = Command::new(shell.program());
-        configure_shell_command(&mut command, source, config, workdir, shell);
+        let mut command = host_shell_command(source, config, workdir, shell)?;
         if let Some(runtime) = crate::task_environment::bundled_runtime()? {
             #[cfg(windows)]
             runtime.restore_venv_launchers(&directory)?;
             let mut paths: Vec<_> = crate::task_environment::project_tool_paths(&directory).collect();
             paths.extend(runtime.bin_paths());
-            // Preserve the platform paths configure_shell_command already supplied.
+            // Preserve the platform paths the host shell already supplied.
             let configured_path = command.as_std().get_envs()
                 .find_map(|(key, value)| key.eq_ignore_ascii_case("PATH").then_some(value).flatten())
                 .unwrap_or_default();

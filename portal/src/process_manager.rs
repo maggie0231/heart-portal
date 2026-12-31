@@ -308,14 +308,12 @@ impl ProcessManager {
         config: &PortalConfig,
         command: &str,
         workdir: &str,
-        extra_env: &[(String, String)],
     ) -> Result<SessionInfo> {
         let (_switch, commands) = tokio::sync::watch::channel(true);
         self.spawn_with_shell(
             config,
             command,
             workdir,
-            extra_env,
             ExecShell::Default,
             OutputEncoding::Auto.for_shell(ExecShell::Default),
             None,
@@ -330,7 +328,6 @@ impl ProcessManager {
         config: &PortalConfig,
         command: &str,
         workdir: &str,
-        extra_env: &[(String, String)],
         shell: ExecShell,
         output_encoding: OutputEncoding,
         scene_id: Option<&str>,
@@ -353,9 +350,6 @@ impl ProcessManager {
         let notify = Arc::new(Notify::new());
 
         let mut cmd = crate::sandbox::shell_command(config, command, workdir, shell)?;
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
 
         anyhow::ensure!(!commands.has_changed()? && *commands.borrow(), "Command permission changed before launch");
         if let Some(run) = &host { run.check()?; }
@@ -876,7 +870,7 @@ mod tests {
                 let mut config = PortalConfig::default();
                 config.security.workspace_root = std::env::current_dir().unwrap();
                 barrier.wait().await;
-                manager.spawn(&config, "sleep 20", ".", &[]).await
+                manager.spawn(&config, "sleep 20", ".").await
             });
         }
         let mut started = 0;
@@ -890,7 +884,7 @@ mod tests {
         assert_eq!(started, 1);
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
-        manager.spawn(&config, "exit 0", ".", &[]).await.unwrap();
+        manager.spawn(&config, "exit 0", ".").await.unwrap();
     }
 
     #[test]
@@ -1110,7 +1104,7 @@ mod tests {
         let (_switch, commands) = tokio::sync::watch::channel(true);
         let info = pm
             .spawn_with_shell(
-                &config, "echo portal_callback_test", ".", &[], ExecShell::Default,
+                &config, "echo portal_callback_test", ".", ExecShell::Default,
                 OutputEncoding::Auto.for_shell(ExecShell::Default), Some("room-a"),
                 commands,
                 None,
@@ -1152,7 +1146,6 @@ mod tests {
                 &config,
                 "printf 'Continue? [y/N] '; read answer; echo finished",
                 ".",
-                &[],
                 ExecShell::Default,
                 OutputEncoding::Utf8,
                 Some("room-a"),
@@ -1190,7 +1183,7 @@ mod tests {
 
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
-        pm.spawn(&config, "echo standalone", ".", &[])
+        pm.spawn(&config, "echo standalone", ".")
             .await
             .unwrap();
 
@@ -1208,7 +1201,7 @@ mod tests {
 
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
-        let info = pm.spawn(&config, "sleep 30", ".", &[]).await.unwrap();
+        let info = pm.spawn(&config, "sleep 30", ".").await.unwrap();
         pm.kill(&info.session_id).await.unwrap();
 
         assert_eq!(wait_for_hits(&server, 1, Duration::from_secs(2)).await, 0);
@@ -1225,7 +1218,7 @@ mod tests {
 
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
-        pm.spawn(&config, "sleep 30", ".", &[]).await.unwrap();
+        pm.spawn(&config, "sleep 30", ".").await.unwrap();
         pm.kill_all().await;
 
         assert_eq!(wait_for_hits(&server, 1, Duration::from_secs(2)).await, 0);
@@ -1249,7 +1242,6 @@ mod tests {
                 &config,
                 "trap '' TERM; (sleep 6; echo leaked > child.txt) & wait",
                 ".",
-                &[],
             )
             .await
             .unwrap();
@@ -1271,7 +1263,7 @@ mod tests {
         let mut config = PortalConfig::default();
         config.security.workspace_root = root.clone();
         let pm = Arc::new(ProcessManager::new(HeartCallback::new()));
-        let info = pm.spawn(&config, "sleep 30", ".", &[]).await.unwrap();
+        let info = pm.spawn(&config, "sleep 30", ".").await.unwrap();
         let writer = {
             let pm = Arc::clone(&pm);
             let session_id = info.session_id.clone();
@@ -1297,7 +1289,7 @@ mod tests {
 
         let mut config = PortalConfig::default();
         config.security.workspace_root = std::env::current_dir().unwrap();
-        pm.spawn(&config, "echo nope", ".", &[]).await.unwrap();
+        pm.spawn(&config, "echo nope", ".").await.unwrap();
 
         assert_eq!(wait_for_hits(&server, 1, Duration::from_secs(10)).await, 1);
         // First retry would land 2s later — confirm it never comes.

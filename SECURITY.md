@@ -12,17 +12,17 @@ Town-Client defaults to supervised access. Standalone Portal defaults to full ac
 
 ```toml
 # portal.toml
-token = "your-secret-token"
+portal_mcp_token = "your-secret-token"
 ```
 
 Or via environment variable:
 ```bash
-export PORTAL_TOKEN="your-secret-token"
+export PORTAL_MCP_TOKEN="your-secret-token"
 ```
 
-- No token = open access (only use on trusted networks)
-- Token is checked on every new TCP connection during `initialize`
-- One token per Portal instance — one Portal per being is the expected pattern
+- A nonempty `PORTAL_MCP_TOKEN` overrides the top-level configuration. Without either, direct MCP TCP connections are unauthenticated.
+- On each new authenticated TCP connection, send the `auth` method with `params.token` before `initialize`. Relay credentials are separate.
+- Start and restart Portal from its trusted service manager. A new instance launched from a tool shell cannot inherit service tokens. For an upgrade, verify the manager or protected configuration supplies authentication before restarting.
 
 ### 2. Tool Switches — What classes of actions are allowed
 
@@ -60,9 +60,12 @@ max_file_size = 10485760  # 10MB (default)
 exec_allowlist = ["ls", "cat", "grep", "python3", "node"]
 ```
 
-- When set, only listed commands can be executed
-- When not set, any command is allowed (still runs as your user, not root)
-- All commands run in the workspace directory by default
+- `exec_allowlist` optionally checks command names. Interpreters can execute other programs. The workspace is the default working directory.
+- **Read-only** disables shell execution. **Supervised** uses the offline OS sandbox on Windows and macOS. When the sandbox is unavailable, execution fails closed.
+- **Full access** launches foreground and background `portal_exec` commands with the same [environment allowlist](portal/src/exec_policy.rs). The shell gets home, user, temporary and locale settings, selected platform and SDK paths, CA locations and the command search path. Project tools and the bundled runtime keep their priority. Portal resolves the outer shell separately from that path.
+- HTTP, HTTPS and SOCKS proxy endpoints without credentials and simple bypass lists can pass through. Proxies with user information, paths, queries or fragments are omitted. A client may then connect directly. Enforce mandatory proxy use at the network boundary.
+- Service tokens, API keys, SSH agent sockets, interpreter preload options and arbitrary custom variables are excluded. Keep secrets out of allowed values, arguments and tool output. This policy also covers Pi calls routed through `portal_exec`. Kits, external executors and independent tool servers have their own launch policies.
+- Full access still runs under the host account. Commands can read accessible files and use the host network, including reachable local services. For untrusted workloads, isolate the account, files and network separately.
 
 #### Max File Size
 
@@ -75,10 +78,9 @@ max_file_size = 5242880  # 5MB
 ## What Portal Cannot Do
 
 - **Cannot reuse a supervised file grant** for another request or another canonical target
-- **Cannot escalate privileges** — runs as your user, never as root
+- **Process identity** depends on the launching account. Run Portal without elevated privileges.
 - **Configuration changes** can take effect on restart. Protect the configuration and local Desktop credentials.
 - **Cannot bypass tool switches** — disabled tools don't exist in the tool list
-- **Cannot see other computers** — Portal only exposes the machine it runs on
 
 ## Recommended Setup
 
@@ -88,7 +90,7 @@ max_file_size = 5242880  # 5MB
 name = "my-portal"
 bind = "0.0.0.0:9100"
 workspace = "/home/me/projects"
-token = "a-strong-random-token"
+portal_mcp_token = "a-strong-random-token"
 
 [tools]
 exec = true
@@ -102,7 +104,7 @@ web_fetch = true
 name = "guest-portal"
 bind = "0.0.0.0:9200"
 workspace = "/home/me/guest-workspace"
-token = "one-time-guest-token"
+portal_mcp_token = "one-time-guest-token"
 
 [tools]
 exec = false          # No shell access

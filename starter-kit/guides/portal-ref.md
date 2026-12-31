@@ -107,7 +107,13 @@ Desktop bundles pinned Python and Node interpreters beside Portal. Invoke
 `python3`/`python` or `node` directly through `portal_exec`; the engine prepares
 HOME, temporary and cache directories automatically. No environment tool,
 interpreter search or generated launcher is needed. The initial bundle contains
-only the interpreters, without document or plotting packages.
+the interpreters and the packages listed by the installed runtime.
+
+In full access, foreground and background commands get the same limited
+environment. Project tools and bundled runtimes keep their search order.
+Use configured tools for authenticated services. Do not ask for keys in
+commands or dump the environment. A shell cannot pass Portal's service
+credentials to an upgrade or restart. Use the trusted service manager.
 
 For existing text use `portal_file_read` with `include_metadata:true`, then pass
 the whole-file `sha256` as `expected_sha256` to write or edit. For a new file use

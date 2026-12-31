@@ -1142,7 +1142,7 @@ async fn pipe_session(root: &Fixture, host: &ToolHost, handler: &ModeDesktop, me
     lease.submission = meta["portal_submission"].as_str().map(str::to_owned);
     let (_enabled, commands) = tokio::sync::watch::channel(true);
     let shell = crate::exec_policy::ExecShell::Default;
-    let info = pm.spawn_with_shell(&config, sleep, config.security.workspace_root.to_str().unwrap(), &[],
+    let info = pm.spawn_with_shell(&config, sleep, config.security.workspace_root.to_str().unwrap(),
         shell, crate::tools::text::OutputEncoding::Auto.for_shell(shell), Some("scene"), commands, Some(lease)).await?;
     Ok(info)
 }

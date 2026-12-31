@@ -4,12 +4,15 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
+import socket
 import stat
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import uuid
 
 sys.dont_write_bytecode = True
 REPO = Path(__file__).resolve().parents[2]
@@ -83,6 +86,63 @@ class PublicDiagnosticsTests(fixture.KitLifecycleTests):
             self.assertNotIn(url, json.dumps(setup))
 
 
+class ShellEnvironmentTests(fixture.KitLifecycleTests):
+    tools_enabled = True
+
+    def setUp(self):
+        self.unknown = 'UNLISTED_' + uuid.uuid4().hex
+        sdk = Path(tempfile.gettempdir()) / 'SDK 测试'
+        self.runtime_env = {
+            self.unknown: 'fixture', 'Fireworks_Api_Key': 'fixture', 'FIREWORKS_API_KEY': 'fixture',
+            'PORTAL_MCP_TOKEN': uuid.uuid4().hex, 'HEART_PORTAL_TEST_MARKER': 'fixture',
+            'SSH_AUTH_SOCK': 'fixture', 'NODE_OPTIONS': '--trace-warnings', 'PYTHONPATH': 'fixture',
+            'HTTP_PROXY': 'http://user:fixture@proxy.invalid:8080', 'ALL_PROXY': 'https://proxy.invalid/private',
+            'HTTPS_PROXY': 'http://proxy.invalid:8080', 'NO_PROXY': 'localhost,.example.org',
+            'JAVA_HOME': str(sdk), 'SSL_CERT_FILE': str(sdk / 'ca.pem'), 'PYTHONNOUSERSITE': '1',
+            'USER': 'fixture-user', 'TZ': 'UTC',
+        }
+        super().setUp()
+
+    def test_host_shell_filters_parent_without_changing_service_auth(self):
+        # Report names only, even if a developer's environment contains real credentials.
+        blocked = [self.unknown, 'Fireworks_Api_Key', 'FIREWORKS_API_KEY', 'PORTAL_MCP_TOKEN',
+                   'HEART_PORTAL_TEST_MARKER', 'HEART_PORTAL_SUPERVISED', 'SSH_AUTH_SOCK',
+                   'NODE_OPTIONS', 'PYTHONPATH', 'HTTP_PROXY', 'ALL_PROXY']
+        expected = {name: self.runtime_env[name] for name in
+                    ('JAVA_HOME', 'SSL_CERT_FILE', 'PYTHONNOUSERSITE', 'USER', 'TZ', 'HTTPS_PROXY', 'NO_PROXY')}
+        expected['HOME'] = str(self.root / 'home')
+        (self.root / 'check.py').write_text(f"""
+import os
+print(','.join(name for name in {blocked!r} if name in os.environ) or 'clean')
+print(','.join(name for name, value in {expected!r}.items() if os.getenv(name) != value) or 'preserved')
+""", encoding='utf-8')
+        commands = {'default': shlex.quote(sys.executable)}
+        if os.name == 'nt':
+            commands = {'default': f'"{sys.executable}"', 'powershell': "& '" + sys.executable.replace("'", "''") + "'"}
+        for shell, python in commands.items():
+            for background in (False, True):
+                with self.subTest(shell=shell, background=background):
+                    args = dict(command=python + ' -I check.py', shell=shell, background=background, workdir=str(self.root))
+                    if background:
+                        session = self.value('portal_exec', args)['session_id']
+                        def finished():
+                            log = self.value('portal_process', dict(action='log', session_id=session))
+                            return log if log['status']['kind'] == 'exited' else None
+                        log = self.until(finished)
+                        self.assertEqual(log['status']['code'], 0)
+                        output = log['output']
+                    else:
+                        result = self.call('portal_exec', args)
+                        self.assertFalse(result.get('isError'))
+                        output = result['content'][0]['text']
+                    self.assertEqual(output.strip().splitlines(), ['clean', 'preserved'])
+
+        with socket.create_connection(('127.0.0.1', self.port), timeout=5) as client, client.makefile('rb') as reader:
+            client.sendall(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
+            self.assertEqual(json.loads(reader.readline())['error']['code'], -32001)
+        self.assertEqual(self.value('portal_status')['authorization']['permission_mode'], 'FullAccess')
+
+
 class StandalonePermissionsTests(fixture.KitLifecycleTests):
     tools_enabled = True
 
@@ -108,7 +168,7 @@ class StandalonePermissionsTests(fixture.KitLifecycleTests):
 
 
 if __name__ == '__main__':
-    suite = unittest.TestSuite(cls(name) for cls in (MetadataTests, PublicDiagnosticsTests, StandalonePermissionsTests)
+    suite = unittest.TestSuite(cls(name) for cls in (MetadataTests, PublicDiagnosticsTests, ShellEnvironmentTests, StandalonePermissionsTests)
                                for name in cls.__dict__ if name.startswith('test_'))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not result.wasSuccessful())
