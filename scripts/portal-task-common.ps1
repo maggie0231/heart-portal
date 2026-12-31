@@ -7,6 +7,31 @@ function Get-PortalSavedValue([string]$Root, [string]$FileName) {
     return ''
 }
 
+# Called under the lifecycle lock, before replacing a stopped installation's launch.
+function Resolve-PortalStartLaunch($Request) {
+    $path = Join-Path $Request.root '.portal-launch.json'
+    $launch = $Request.launch
+    if (-not (Test-Path -LiteralPath $path)) { return $launch }
+    try { $saved = Read-PortalJson $path }
+    catch { throw 'Cannot read saved Portal launch configuration.' }
+    if (-not $saved -or $saved.protocol -ne 1 -or -not $saved.environment) {
+        throw 'Invalid saved Portal launch configuration.'
+    }
+    if (-not $launch) { return $saved }
+
+    # An explicit token or a protected TOML configuration can rotate credentials.
+    # A caller with a filtered environment cannot silently remove an existing one.
+    $token = $saved.environment.PORTAL_MCP_TOKEN
+    if ($token -and -not $launch.environment.PORTAL_MCP_TOKEN -and -not $Request.config_has_mcp_token) {
+        if ($token -isnot [string] -or -not $saved.identity -or $saved.identity -cne $launch.identity -or
+            -not $saved.arguments -or $saved.arguments[1] -cne $launch.arguments[1]) {
+            throw 'Cannot reuse Portal authentication for a different instance or configuration. Supply a new MCP token before restarting.'
+        }
+        Add-Member -InputObject $launch.environment -NotePropertyName PORTAL_MCP_TOKEN -NotePropertyValue $token -Force
+    }
+    return $launch
+}
+
 function Test-PortalScriptCommand([string]$CommandLine, [string]$ScriptPath) {
     if (-not $CommandLine) { return $false }
     # Match the complete argument, not another checkout with a similar prefix.

@@ -96,20 +96,43 @@ class ShellEnvironmentTests(fixture.KitLifecycleTests):
             self.unknown: 'fixture', 'Fireworks_Api_Key': 'fixture', 'FIREWORKS_API_KEY': 'fixture',
             'PORTAL_MCP_TOKEN': uuid.uuid4().hex, 'HEART_PORTAL_TEST_MARKER': 'fixture',
             'SSH_AUTH_SOCK': 'fixture', 'NODE_OPTIONS': '--trace-warnings', 'PYTHONPATH': 'fixture',
+            'GIT_SSH_COMMAND': 'fixture', 'NPM_TOKEN': 'fixture', 'XAUTHORITY': 'fixture',
+            'PIP_TRUSTED_HOST': 'fixture.invalid', 'PIP_FIND_LINKS': 'https://fixture@repo.invalid/',
             'HTTP_PROXY': 'http://user:fixture@proxy.invalid:8080', 'ALL_PROXY': 'https://proxy.invalid/private',
-            'HTTPS_PROXY': 'http://proxy.invalid:8080', 'NO_PROXY': 'localhost,.example.org',
+            'HTTPS_PROXY': 'http://proxy.invalid:8080',
+            'NO_PROXY': 'localhost 127.0.0.1,bad:fixture@proxy.invalid,.example.org,<local>',
             'JAVA_HOME': str(sdk), 'SSL_CERT_FILE': str(sdk / 'ca.pem'), 'PYTHONNOUSERSITE': '1',
             'USER': 'fixture-user', 'TZ': 'UTC',
         }
+        self.build_env = {
+            'GIT_AUTHOR_NAME': 'Fixture Author', 'GIT_AUTHOR_EMAIL': 'author@example.invalid',
+            'GIT_COMMITTER_NAME': 'Fixture Committer', 'GIT_COMMITTER_EMAIL': 'commit@example.invalid',
+            'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+            'CMAKE_GENERATOR': 'fixture', 'CMAKE_GENERATOR_PLATFORM': 'fixture-platform',
+            'CMAKE_GENERATOR_TOOLSET': 'fixture-toolset', 'GRADLE_USER_HOME': str(sdk / 'gradle'),
+            'MAVEN_HOME': str(sdk / 'maven'), 'NVM_DIR': str(sdk / 'node'),
+            'PYENV_ROOT': str(sdk / 'python'), 'VCPKG_ROOT': str(sdk / 'vcpkg'),
+            'GOPRIVATE': '*.example.invalid,internal.invalid/team',
+            'PIP_NO_INDEX': '1', 'PIP_INDEX_URL': 'https://pypi.invalid/simple/',
+            'PIP_EXTRA_INDEX_URL': 'https://one.invalid/simple https://two.invalid/simple',
+            'NPM_CONFIG_REGISTRY': 'https://npm.invalid/repository/group/',
+            'PNPM_CONFIG_REGISTRY': 'https://pnpm.invalid:8443/',
+        }
+        if os.name == 'nt':
+            self.build_env.update(VCToolsVersion='fixture', ALLUSERSPROFILE=str(sdk / 'shared'))
+        self.runtime_env.update(self.build_env)
         super().setUp()
 
     def test_host_shell_filters_parent_without_changing_service_auth(self):
         # Report names only, even if a developer's environment contains real credentials.
         blocked = [self.unknown, 'Fireworks_Api_Key', 'FIREWORKS_API_KEY', 'PORTAL_MCP_TOKEN',
                    'HEART_PORTAL_TEST_MARKER', 'HEART_PORTAL_SUPERVISED', 'SSH_AUTH_SOCK',
+                   'GIT_SSH_COMMAND', 'NPM_TOKEN', 'XAUTHORITY', 'PIP_TRUSTED_HOST', 'PIP_FIND_LINKS',
                    'NODE_OPTIONS', 'PYTHONPATH', 'HTTP_PROXY', 'ALL_PROXY']
         expected = {name: self.runtime_env[name] for name in
-                    ('JAVA_HOME', 'SSL_CERT_FILE', 'PYTHONNOUSERSITE', 'USER', 'TZ', 'HTTPS_PROXY', 'NO_PROXY')}
+                    ('JAVA_HOME', 'SSL_CERT_FILE', 'PYTHONNOUSERSITE', 'USER', 'TZ', 'HTTPS_PROXY')}
+        expected.update(self.build_env)
+        expected['NO_PROXY'] = 'localhost 127.0.0.1,.example.org,<local>'
         expected['HOME'] = str(self.root / 'home')
         (self.root / 'check.py').write_text(f"""
 import os
@@ -143,6 +166,28 @@ print(','.join(name for name, value in {expected!r}.items() if os.getenv(name) !
         self.assertEqual(self.value('portal_status')['authorization']['permission_mode'], 'FullAccess')
 
 
+class PrivateRegistryTests(fixture.KitLifecycleTests):
+    tools_enabled = True
+
+    def setUp(self):
+        self.runtime_env = {
+            'NPM_CONFIG_REGISTRY': 'https://user:fixture@npm.invalid/',
+            'PNPM_CONFIG_REGISTRY': 'https://pnpm.invalid/path?token=fixture',
+            'PIP_INDEX_URL': 'https://fixture@pip.invalid/simple',
+            'PIP_EXTRA_INDEX_URL': 'https://one.invalid/ https://two.invalid/#fixture',
+        }
+        super().setUp()
+
+    def test_private_registry_credentials_are_not_forwarded(self):
+        names = list(self.runtime_env)
+        (self.root / 'check.py').write_text(
+            f"import os\nprint(','.join(k for k in {names!r} if k in os.environ) or 'clean')\n", encoding='utf-8')
+        python = f'"{sys.executable}"' if os.name == 'nt' else shlex.quote(sys.executable)
+        result = self.call('portal_exec', dict(command=python + ' -I check.py', workdir=str(self.root)))
+        self.assertEqual(result.get('exit_code'), 0)
+        self.assertEqual(result['content'][0]['text'].strip(), 'clean')
+
+
 class StandalonePermissionsTests(fixture.KitLifecycleTests):
     tools_enabled = True
 
@@ -168,7 +213,7 @@ class StandalonePermissionsTests(fixture.KitLifecycleTests):
 
 
 if __name__ == '__main__':
-    suite = unittest.TestSuite(cls(name) for cls in (MetadataTests, PublicDiagnosticsTests, ShellEnvironmentTests, StandalonePermissionsTests)
+    suite = unittest.TestSuite(cls(name) for cls in (MetadataTests, PublicDiagnosticsTests, ShellEnvironmentTests, PrivateRegistryTests, StandalonePermissionsTests)
                                for name in cls.__dict__ if name.startswith('test_'))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not result.wasSuccessful())

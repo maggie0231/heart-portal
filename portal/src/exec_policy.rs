@@ -153,13 +153,19 @@ const SHELL_ENV: &[&str] = &[
     "JAVA_HOME", "JDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME",
     "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOROOT", "DOTNET_ROOT", "CUDA_PATH",
     "PNPM_HOME", "SDKROOT", "DEVELOPER_DIR", "CMAKE_PREFIX_PATH", "PKG_CONFIG_PATH",
+    "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM", "CMAKE_GENERATOR_TOOLSET",
+    "GRADLE_USER_HOME", "MAVEN_HOME", "NVM_DIR", "PYENV_ROOT", "VCPKG_ROOT",
+    // Git identity and non-interactive operation, not credential helpers or SSH commands.
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "PIP_NO_INDEX", "GOPRIVATE",
 ];
 
 #[cfg(windows)]
 const PLATFORM_ENV: &[&str] = &[
     "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "USERNAME", "USERPROFILE",
     "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "PUBLIC",
-    "INCLUDE", "LIB", "LIBPATH", "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
+    "ALLUSERSPROFILE", "INCLUDE", "LIB", "LIBPATH", "VSINSTALLDIR", "VCINSTALLDIR",
+    "VCToolsInstallDir", "VCToolsVersion",
     "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion",
 ];
 
@@ -169,25 +175,47 @@ const PLATFORM_ENV: &[&str] = &[
     "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
 ];
 
-fn proxy_endpoint(value: &str) -> bool {
-    // Check the raw authority as well: URL normalization can hide userinfo,
-    // backslashes or dot segments. Forward the original spelling for CLI tools.
-    let (scheme, address) = value.split_once("://").unwrap_or(("http", value));
-    let authority = address.strip_suffix('/').unwrap_or(address);
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" | "socks5h")
-        && !authority.is_empty()
+// Check the raw authority before URL normalization can hide userinfo or backslashes.
+fn plain_authority(authority: &str) -> bool {
+    !authority.is_empty()
         && !authority.ends_with(':')
         && authority.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
         && url::Url::parse(&format!("http://{authority}")).is_ok_and(|url| url.has_host())
 }
 
-fn proxy_bypass_list(value: &str) -> bool {
-    value.split(',').map(str::trim).all(|entry| {
-        if let Some((ip, mask)) = entry.split_once('/') {
-            return ip.parse::<std::net::IpAddr>().is_ok() && mask.parse::<u8>().is_ok();
-        }
-        entry.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]*".contains(&b))
-    })
+fn proxy_endpoint(value: &str) -> bool {
+    let (scheme, address) = value.split_once("://").unwrap_or(("http", value));
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "socks" | "socks4" | "socks4a" | "socks5" | "socks5h")
+        && plain_authority(address.strip_suffix('/').unwrap_or(address))
+}
+
+fn registry_endpoint(value: &str) -> bool {
+    let Some((scheme, address)) = value.split_once("://") else { return false };
+    let (authority, path) = address.split_once('/').unwrap_or((address, ""));
+    // Package indexes commonly have a repository path. Exclude encoded delimiters,
+    // parameters, fragments and relative segments instead of rewriting the URL.
+    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && plain_authority(authority)
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_~/".contains(&b))
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn proxy_bypass_rule(entry: &str) -> bool {
+    if let Some((ip, mask)) = entry.split_once('/') {
+        let Ok(ip) = ip.parse::<std::net::IpAddr>() else { return false };
+        return mask.parse::<u8>().is_ok_and(|bits| bits <= if ip.is_ipv4() { 32 } else { 128 });
+    }
+    entry.eq_ignore_ascii_case("<local>")
+        || entry.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]*".contains(&b))
+}
+
+fn proxy_bypass_list(value: &str) -> Option<String> {
+    // Clients differ on whitespace separators. Keep their original spelling,
+    // and never salvage pieces of a malformed or credential-bearing entry.
+    let entries: Vec<_> = value.split(',')
+        .filter(|raw| raw.split([' ', '\t']).all(proxy_bypass_rule))
+        .collect();
+    (!entries.is_empty()).then(|| entries.join(","))
 }
 
 fn shell_environment(cmd: &mut Command, config: &PortalConfig) {
@@ -209,7 +237,22 @@ fn shell_environment(cmd: &mut Command, config: &PortalConfig) {
     }
     for name in ["NO_PROXY", "no_proxy"] {
         if let Ok(value) = std::env::var(name) {
-            if proxy_bypass_list(&value) {
+            if let Some(value) = proxy_bypass_list(&value) {
+                cmd.env(name, value);
+            }
+        }
+    }
+    for name in [
+        "NPM_CONFIG_REGISTRY", "npm_config_registry", "PNPM_CONFIG_REGISTRY", "pnpm_config_registry",
+        "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            let safe = if name == "PIP_EXTRA_INDEX_URL" {
+                !value.trim().is_empty() && value.split_ascii_whitespace().all(registry_endpoint)
+            } else {
+                registry_endpoint(&value)
+            };
+            if safe {
                 cmd.env(name, value);
             }
         }
@@ -455,9 +498,33 @@ mod tests {
         ] {
             assert!(!proxy_endpoint(value), "{value}");
         }
-        assert!(proxy_bypass_list("localhost,.example.org, *.local,127.0.0.0/8,[::1]:9000,::1/128,*"));
-        for value in ["example.org,user:secret@proxy.example", "https://proxy.example/path", "host?secret"] {
-            assert!(!proxy_bypass_list(value));
+    }
+
+    #[test]
+    fn registry_urls_accept_plain_repository_paths_without_loosening_proxy_checks() {
+        for value in ["https://packages.example", "http://[::1]:8080/simple/", "HTTPS://host/repo/team-1.2_test/"] {
+            assert!(registry_endpoint(value), "{value}");
+        }
+        for value in [
+            "host/simple", "file:///repo", "https:///simple", "https://host:65536/",
+            "https://user:password@host/", "https://token@host/", "https://@host/",
+            "https://user%40host/", "https://host\\user@other/", "https://host/simple?key=value",
+            "https://host/path#token", "https://host/../simple", "https://host/%2e%2e/simple",
+            "https://host/path;token=value", "https://host/\n", "https://host/ https://other/",
+        ] {
+            assert!(!registry_endpoint(value), "{value}");
+        }
+        assert!(!proxy_endpoint("https://host/repo/"));
+    }
+
+    #[test]
+    fn proxy_bypass_rules_are_filtered_individually() {
+        let valid = "localhost 127.0.0.1,.example.org, *.local,127.0.0.0/8,[::1]:9000\t::1/128,*,<local>";
+        assert_eq!(proxy_bypass_list(valid).as_deref(), Some(valid));
+        let mixed = "example.org,user:secret@proxy.example,10.0.0.0/64,*.local,https://bad,::1/129,localhost";
+        assert_eq!(proxy_bypass_list(mixed).as_deref(), Some("example.org,*.local,localhost"));
+        for value in ["user:secret@proxy.example", "host user:key@proxy", "https://proxy.example/path", "host?secret", "host\nother"] {
+            assert!(proxy_bypass_list(value).is_none());
         }
     }
 

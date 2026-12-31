@@ -88,12 +88,11 @@ try {
     if ($relative -notin @('heart-portal.exe', 'heart-portal-windows-x86_64.exe', 'heart-portal-windows-aarch64.exe', 'target\release\heart-portal.exe')) { throw 'Invalid Portal executable path.' }
     $savedExe = Get-PortalSavedValue $root '.portal-executable'
     if ($savedExe -and $savedExe -ne $relative) { throw "This folder already manages $savedExe; run that executable." }
+    $launch = Resolve-PortalStartLaunch $request
+    if (-not $launch -or $launch.protocol -ne 1) { throw 'Portal launch configuration is missing.' }
     [IO.File]::WriteAllText((Join-Path $root '.portal-executable'), $relative)
     if ($taskName -and (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) { Stop-ScheduledTask -TaskName $taskName }
     Stop-PortalCheckoutProcesses $root @([int]$request.parent_pid) -RecordedRuntimeOnly
-    $launch = $request.launch
-    if (-not $launch) { $launch = Read-PortalJson (Join-Path $root '.portal-launch.json') }
-    if (-not $launch -or $launch.protocol -ne 1) { throw 'Portal launch configuration is missing.' }
     $config = [string]$launch.arguments[1]
     if (-not (Test-Path -LiteralPath $config)) {
         if (-not $request.initialize_config) { throw "Config not found: $config" }

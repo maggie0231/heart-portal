@@ -38,8 +38,8 @@ pub async fn run(
     let connect = connect_override.as_deref();
     let explicit = config.is_some() || connect.is_some() || name.is_some() || !overrides.is_empty();
     let saved = root.join(".portal-launch.json");
-    let (launch, initialize_config) = if action != "start" || (!explicit && saved.is_file()) {
-        (Value::Null, false)
+    let (launch, initialize_config, config_has_mcp_token) = if action != "start" || (!explicit && saved.is_file()) {
+        (Value::Null, false, false)
     } else {
         make_launch(&root, config, connect, name, overrides)?
     };
@@ -75,6 +75,7 @@ pub async fn run(
     let request = json!({
         "action": action, "root": root, "target": exe, "launch": launch,
         "initialize_config": initialize_config, "explicit": explicit,
+        "config_has_mcp_token": config_has_mcp_token,
         "parent_pid": std::process::id(), "version": crate::upgrade::PORTAL_VERSION,
     });
     crate::windows_upgrade::write_json(&stage.join("request.json"), &request)?;
@@ -282,10 +283,22 @@ fn make_launch(
     connect: Option<&str>,
     name: Option<&str>,
     overrides: &[String],
-) -> Result<(Value, bool)> {
+) -> Result<(Value, bool, bool)> {
     // Changing only --name/--connect must retain the saved explicit config.
-    let config_path =
-        crate::paths::locate_config(config.map(Path::new), &[root.to_path_buf()])?.path;
+    let roots = [root.to_path_buf()];
+    let mut config_path = crate::paths::locate_config(config.map(Path::new), &roots)?.path;
+    // Keep the spelling the worker checks under lock. Windows directories can
+    // be case-sensitive, so a case-only match alone cannot authorize token reuse.
+    if config.is_some() && root.join(".portal-launch.json").is_file() {
+        if let Ok(saved) = crate::paths::locate_config(None, &roots) {
+            if saved.path != config_path
+                && saved.path.as_os_str().eq_ignore_ascii_case(config_path.as_os_str())
+                && same_file::is_same_file(&saved.path, &config_path).unwrap_or(false)
+            {
+                config_path = saved.path;
+            }
+        }
+    }
     let (resolved, initialize_config) = if config_path.try_exists()? {
         (
             crate::config::PortalConfig::load(
@@ -356,6 +369,7 @@ fn make_launch(
             "working_directory": std::env::current_dir()?, "environment": environment,
         }),
         initialize_config,
+        resolved.portal_mcp_token.is_some(),
     ))
 }
 
@@ -371,12 +385,26 @@ mod tests {
         std::fs::write(&config, "[security]\npermission_mode='full-access'\n").unwrap();
         for mode in ["read-only", "supervised", "auto-review", "full-access"] {
             let overrides = vec!["--permission-mode".into(), mode.into(), "--exec-enabled".into(), "false".into(), "--kits-enabled".into(), "false".into()];
-            let (launch, initialize) = make_launch(&root, config.to_str(), None, Some("fixture"), &overrides).unwrap();
+            let (launch, initialize, config_auth) = make_launch(&root, config.to_str(), None, Some("fixture"), &overrides).unwrap();
             assert!(!initialize);
+            assert!(!config_auth);
             let arguments: Vec<String> = serde_json::from_value(launch["arguments"].clone()).unwrap();
             assert_eq!(&arguments[4..], overrides);
             assert_eq!(arguments[1], config.to_str().unwrap());
         }
+        std::fs::write(&config, "portal_mcp_token='config-fixture'\n").unwrap();
+        let (launch, _, config_auth) = make_launch(&root, config.to_str(), None, None, &[]).unwrap();
+        assert!(config_auth);
+        assert!(!launch.to_string().contains("config-fixture"));
+        let saved = json!({"arguments": ["--config", config]});
+        std::fs::write(root.join(".portal-launch.json"), saved.to_string()).unwrap();
+        let alternate = root.join("PORTAL.toml");
+        if !alternate.exists() {
+            std::fs::write(&alternate, "# distinct case-sensitive file\n").unwrap();
+        }
+        let (restart, _, _) = make_launch(&root, alternate.to_str(), None, None, &[]).unwrap();
+        let expected = if same_file::is_same_file(&alternate, &config).unwrap() { config } else { alternate };
+        assert_eq!(restart["arguments"][1], expected.to_str().unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
